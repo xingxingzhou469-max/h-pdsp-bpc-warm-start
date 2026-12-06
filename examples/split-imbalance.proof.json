@@ -1,0 +1,1 @@
+{"graph_sha256": "5495b535f72453124c4598e5c1fd0f318d5dafed73d71d07ec0429916ab084ab", "vehicles": 2, "L": "4", "U": "4", "witness": [{"nodes": [1, 2], "amounts": ["4", "4"]}, {"nodes": [3, 4], "amounts": ["1", "1"]}], "proof": {"kind": "physical", "target": 20}}

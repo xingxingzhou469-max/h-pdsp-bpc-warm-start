@@ -1,0 +1,1 @@
+{"supply": [0, 4, 0, 1, 0], "population": [0, 0, 3, 0, 2], "travel": [[0, 1, null, 1, null], [null, 0, 1, null, null], [1, null, 0, null, null], [null, null, null, 0, 1], [1, null, null, null, 0]], "capacity": 5, "limit": 3, "vehicles": 2, "service": [0, 0, 0, 0, 0]}
