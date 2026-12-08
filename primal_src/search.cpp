@@ -2,16 +2,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <map>
 #include <set>
 #include <numeric>
 #include <random>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
-// Canonical chain-rank water fill adapted from fleet-profile-pricing-20261202/primal.cpp.
 namespace {
 using Integer = std::int64_t;
 using Wide = __int128_t;
@@ -228,12 +225,12 @@ class Search {
     std::size_t nextColumn = 0;
     std::vector<Column> anchors;
     std::vector<Stops> fragments;
-    std::vector<double> prices;
     Fleet incumbent, active, trial;
     Wide incumbentValue = 0;
     double activeValue = 0;
     std::vector<int> routeOrder;
-    int iteration = 0, editCount = 0, cursor = 0, pass = 0;
+    int iteration = 0, editCount = 0, cursor = 0, pass = 0, stale = 0;
+    Wide trialFloor = 0;
     bool needPacking = false, inTrial = false;
 
     bool stopped() const { return Clock::now() >= deadline; }
@@ -297,6 +294,8 @@ class Search {
     }
 
     void publish(const Fleet& fleet) {
+        if (std::any_of(fleet.begin(), fleet.end(), [&](const Route& route) { return route.time > limit; }))
+            return;
         const auto score = value(fleet);
         if (candidate) {
             std::vector<int> packed(n + vehicles);
@@ -333,12 +332,6 @@ class Search {
 
     static double marginal(const Route& route, const Curve& background) {
         return route.self + 2.0 * background.dot(route.profile);
-    }
-
-    double charge(const Route& route) const {
-        double total = 0;
-        for (int node : route.stops) total += prices[node];
-        return total;
     }
 
     Integer insertionTime(const Stops& base, Integer time, int position, int node) const {
@@ -449,7 +442,6 @@ class Search {
         publish(fleet);
     }
 
-    // Local in-route and between-route moves adapted from fleet-profile-pricing-20261202.
     // All edits use original directed arc costs. In particular, a route
     // obtained by deleting a stop is allowed to become longer.
     bool improveRoute(Fleet& fleet, int index, int rounds, bool randomize = false) {
@@ -651,7 +643,7 @@ class Search {
 
     // A bounded integer set-packing neighborhood. A projection of the current
     // fleet curve orders the search; every selected fleet is scored directly.
-    bool repack(Fleet& fleet, const std::vector<int>& slots, bool tilt) {
+    bool repack(Fleet& fleet, const std::vector<int>& slots) {
         const Fleet base = fleet;
         Mask fixed(maskSize);
         std::vector<Mask> conflicted;
@@ -662,8 +654,7 @@ class Search {
 
         const Curve direction(points(base));
         const auto weight = [&](const Route& route) {
-            return direction.dot(route.profile) + 0.12 * route.self
-                - (tilt ? 0.15 * charge(route) : 0.0);
+            return direction.dot(route.profile) + 0.12 * route.self;
         };
         std::vector<Choice> choices;
         for (int slot : slots) {
@@ -739,47 +730,119 @@ class Search {
         return changed;
     }
 
-    void perturb(Fleet& fleet, int count) {
-        for (int i = 0; i < count; ++i) {
-            auto& route = fleet[routeOrder[i]];
-            if (route.stops.empty()) continue;
-            archive(route);
-            if (i == 0 && iteration % 5 == 0) {
-                route = {};
-                continue;
+    void rebuild(Fleet& fleet) {
+        // Delete consecutive blocks from a shared fleet budget, preserving
+        // temporarily expensive stubs so the repair can reconnect them.
+        const int visits = std::accumulate(fleet.begin(), fleet.end(), 0,
+            [](int count, const Route& route) { return count + int(route.stops.size()); });
+        const int small = std::min(visits, 1 + int(std::sqrt(visits)));
+        const int width = small + (visits-small)*std::min(stale, 128)/128;
+        const double draw = uniform();
+        int release = visits ? 1 + int(draw*draw*width) : 0;
+        int left = visits;
+        std::vector<Stops> blocks = fragments;
+        for (int slot : routeOrder) {
+            auto& route = fleet[slot];
+            const int size = int(route.stops.size());
+            left -= size;
+            const int lo = std::max(0, release-left), hi = std::min(size, release);
+            const int take = lo + rng() % (hi-lo+1);
+            if (!take) continue;
+            release -= take;
+            const int at = rng() % (size-take+1);
+            for (int i = at; i < at+take; ++i)
+                for (int j = i+2; j <= at+take && j <= i+4; ++j) {
+                    blocks.emplace_back(route.stops.begin()+i, route.stops.begin()+j);
+                    blocks.emplace_back(route.stops.rbegin()+size-j, route.stops.rbegin()+size-i);
+                }
+            route.stops.erase(route.stops.begin()+at, route.stops.begin()+at+take);
+            route.time = elapsed(route.stops);
+            if (!evaluate(route, route.time)) {
+                route.profile.clear();
+                route.self = 0;
             }
-            int remove = 1 + rng() % (1 + route.stops.size() / 3);
-            int at = int(rng() % route.stops.size());
-            while (remove-- && !route.stops.empty()) {
-                if (at >= int(route.stops.size())) at = 0;
-                if (iteration % 2 == 0) at = int(rng() % route.stops.size());
-                route.stops.erase(route.stops.begin() + at);
-            }
-            if (!evaluate(route, elapsed(route.stops))) route = {};
         }
+        auto used = usedNodes(fleet);
+        for (int v = 1; v < n; ++v)
+            if (!used[v]) blocks.push_back({v});
+        std::vector<Integer> internal;
+        for (const auto& block : blocks) {
+            Integer t = 0;
+            for (int i = 1; i < int(block.size()); ++i) t += edge(block[i-1], block[i]);
+            internal.push_back(t);
+        }
+        const double timeScale = double(std::max<Integer>(1, limit));
+        const double penalty = double(incumbentValue) * (0.015 + 0.13 * uniform());
+        const double preference = 0.7 + 1.5 * uniform();
+        std::vector<double> noise(n);
+        for (auto& weight : noise) weight = 0.7 + 0.6 * uniform();
+        while (!stopped()) {
+            int selected = -1;
+            double best = 0;
+            Route replacement;
+            bool emptyExamined = false;
+            for (int slot : routeOrder) {
+                const auto& route = fleet[slot];
+                const auto& path = route.stops;
+                const Curve context(points(fleet, slot));
+                const double base = marginal(route, context);
+                const auto rank = [&](double gain, double cost, int first) {
+                    return (gain-penalty*cost)*noise[first]/(.035 + preference*std::max(0.,cost));
+                };
+                const auto keep = [&](const Route& candidate, double score) {
+                    if (better(score, best)) {
+                        best = score;
+                        selected = slot;
+                        replacement = candidate;
+                    }
+                };
+                if (path.empty()) {
+                    if (emptyExamined) continue;
+                    emptyExamined = true;
+                    for (const auto& column : anchors) {
+                        const auto& anchor = column.route;
+                        if (available(anchor.stops, used))
+                            keep(anchor, rank(marginal(anchor,context),anchor.time/timeScale,anchor.stops[0]));
+                    }
+                    continue;
+                }
+                Route candidate;
+                for (int f = 0; f < int(blocks.size()) && !stopped(); ++f) {
+                    const auto& block = blocks[f];
+                    if (!available(block, used)) continue;
+                    for (int pos = 0; pos <= int(path.size()); ++pos) {
+                        const int a = pos ? path[pos-1] : 0;
+                        const int b = pos == int(path.size()) ? 0 : path[pos];
+                        const Integer delta = edge(a,block.front())+internal[f]+edge(block.back(),b)-edge(a,b);
+                        if (route.time+delta > limit) continue;
+                        candidate.stops = path;
+                        candidate.stops.insert(candidate.stops.begin()+pos,block.begin(),block.end());
+                        if (evaluate(candidate, route.time+delta))
+                            keep(candidate,rank(marginal(candidate,context)-base,delta/timeScale,block.front()));
+                    }
+                }
+            }
+            if (selected < 0) break;
+            for (int node : replacement.stops) used[node] = 1;
+            fleet[selected] = std::move(replacement);
+        }
+        for (auto& route : fleet)
+            if (route.time > limit || (exactTime && !exactTime(route.stops.data(), int(route.stops.size()))))
+                route = {};
+        for (const auto& route : fleet) archive(route);
+        publish(fleet);
     }
 
     void newTrial() {
         ++iteration;
         std::shuffle(routeOrder.begin(), routeOrder.end(), rng);
-        trial = iteration % 7 == 0 ? active : incumbent;
-        editCount = std::min(vehicles, 1 + int(rng() % 3));
+        trial = iteration == 1 || uniform() < .13 ? incumbent : active;
+        trialFloor = incumbentValue;
+        editCount = vehicles;
         cursor = 0;
         pass = 0;
         inTrial = true;
-        if (iteration == 1) {
-            editCount = vehicles;
-        } else if (iteration % 17 == 0) {
-            trial = Fleet(vehicles);
-            editCount = vehicles;
-        } else if (iteration % 4 == 1 && vehicles > 1) {
-            editCount = iteration % 8 == 1 ? vehicles : std::min(vehicles, 4);
-            if (!repack(trial, std::vector<int>(routeOrder.begin(), routeOrder.begin() + editCount),
-                        iteration % 8 == 1))
-                perturb(trial, editCount);
-        } else {
-            perturb(trial, editCount);
-        }
+        rebuild(trial);
     }
 
     bool readPath(const int*& data, const int* end, Route& route) {
@@ -800,7 +863,7 @@ public:
            const Integer* t, Valid exactTime, Candidate candidate)
         : n(n), vehicles(std::min(k, n-1)), limit(limit), supply(s, s+n), population(p, p+n),
           edges(t, t+std::size_t(n)*n), rng(0x7c703e222fe7c947ULL), water(supply, population, capacity),
-          exactTime(exactTime), candidate(candidate), maskSize((n+63)/64), prices(n), incumbent(vehicles),
+          exactTime(exactTime), candidate(candidate), maskSize((n+63)/64), incumbent(vehicles),
           active(vehicles), routeOrder(vehicles) {
         std::iota(routeOrder.begin(), routeOrder.end(), 0);
         if (vehicles && capacity) {
@@ -827,14 +890,18 @@ public:
         for (const auto& route : offered) needPacking = archive(route) || needPacking;
         if (isFleet) {
             offered.resize(vehicles);
-            if (value(offered) > incumbentValue) inTrial = false;
+            if (value(offered) > incumbentValue) {
+                inTrial = false;
+                active = offered;
+                activeValue = double(value(offered));
+                stale = 0;
+            }
             publish(offered);
         }
         return 1;
     }
 
-    void step(double seconds, const double* updatedPrices) {
-        std::copy(updatedPrices, updatedPrices+n, prices.begin());
+    void step(double seconds) {
         deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(
             std::chrono::duration<double>(seconds));
         if (!vehicles || (anchors.empty() && pool.empty())) return;
@@ -843,7 +910,7 @@ public:
             const Wide before = incumbentValue;
             Fleet packed = incumbent;
             for (int slot = 0; slot < vehicles && !stopped(); ++slot) coordinate(packed, slot);
-            if (!stopped()) repack(packed, routeOrder, false);
+            if (!stopped()) repack(packed, routeOrder);
             if (incumbentValue > before) inTrial = false;
             needPacking = false;
         }
@@ -867,7 +934,9 @@ public:
                 continue;
             }
             const double score = double(value(trial));
-            if (better(score, activeValue) || iteration % 7 == 0) {
+            stale = incumbentValue > trialFloor ? 0 : std::min(stale+1, 256);
+            const double loss = double(incumbentValue) * (.015 + .125 * stale / 256);
+            if (score >= activeValue || (score >= double(incumbentValue)-loss && uniform() < .30)) {
                 active = trial;
                 activeValue = score;
             }
@@ -894,7 +963,7 @@ public:
         std::vector<std::pair<double, const Route*>> ordered;
         const auto rank = [&](const Column& col) {
             const Route& route = col.route;
-            ordered.emplace_back(route.self + 2.0 * direction.dot(route.profile) - charge(route), &route);
+            ordered.emplace_back(route.self + 2.0 * direction.dot(route.profile), &route);
         };
         for (const auto& col : pool) rank(col);
         if (int(pool.size()) < maxRoutes)
@@ -918,8 +987,8 @@ void primal_free(void* state) { delete static_cast<Search*>(state); }
 int primal_offer(void* state, const int* paths, int count, int fleet) {
     return static_cast<Search*>(state)->offer(paths, count, fleet != 0);
 }
-void primal_step(void* state, double seconds, const double* prices) {
-    static_cast<Search*>(state)->step(seconds, prices);
+void primal_step(void* state, double seconds) {
+    static_cast<Search*>(state)->step(seconds);
 }
 int primal_read(void* state, int* out) { return static_cast<Search*>(state)->read(out); }
 int primal_seeds(void* state, int* out, int capacity, int maxRoutes) {

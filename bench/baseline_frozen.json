@@ -1,0 +1,204 @@
+{
+  "commit": "f3b4a212f1080fcd346a348404811cf8d45f1e56",
+  "cases": {
+    "Syn-S08-Sparse-K2": {
+      "input_sha256": "a83e8ae3e4e99c088da82132ba0a78cad4bdcc90250d51e84786f9e0a8db6af5",
+      "vehicles": 2,
+      "clock_sha256": "378bc15c65104eaea411537dc02e2bd7898a6ca2fd12e33dcba32a809ab89504",
+      "verification_sha256": "2b5e8bae9b44c694cbd80adb881fe1bd58c30dbc052f123fd7a5a5b18b619aa3",
+      "source": "runs/system-test-f3b4a21-20261206/arms/s08-sparse-k2",
+      "checkpoints": {
+        "60": {
+          "L": "12460/29",
+          "U": "12460/29",
+          "sha256": "fa3b3cec1b83c008d4f6d8b6cd30875349d3869de59853ae9d735d61f6a8b96d",
+          "provenance": "external cutoff"
+        }
+      }
+    },
+    "Syn-S08-Dense-K2": {
+      "input_sha256": "c176fc7e9ae01b1871cf5b393e81dab2121e37fae9b53c65b98178fd396faa97",
+      "vehicles": 2,
+      "clock_sha256": "fe8a448cb11096f66c9dc37c14ccb6ee1ba85ce3d00298f4d68dce79b0586950",
+      "verification_sha256": "84efa78e5ef81f20b113a415ce455bcf9a4ce67005bbdc742015870a2ec457c5",
+      "source": "runs/system-test-f3b4a21-20261206/arms/s08-dense-k2",
+      "checkpoints": {
+        "60": {
+          "L": "146500/197",
+          "U": "750",
+          "sha256": "58fc08977c663c081c35e79f24d6c8af206b2830165fd76e51049e449eeec991",
+          "provenance": "external cutoff"
+        }
+      }
+    },
+    "Random-20-3": {
+      "input_sha256": "d93b04458ccbecea2de300489035609ed9218cfcbb7ce56e602a202f6b075983",
+      "vehicles": 1,
+      "clock_sha256": "cf3bd60f5f9fd80b00659a68896f66e195a0d00f580365719e3c1c08754bf7cd",
+      "verification_sha256": "a4493359cb50e04a7d38c9cf3fbf04199e508dcbc8703b0071bec14d6f7c7874",
+      "source": "paper_experiments/runs/t02/Random-20-3/full/attempt-001",
+      "checkpoints": {
+        "60": {
+          "L": "65352/229",
+          "U": "68250/229",
+          "sha256": "a116616a14ead16f8cee63818c853bab631b538f07a66a9ac5ed9793de8aaad7",
+          "provenance": "external cutoff"
+        },
+        "180": {
+          "L": "65352/229",
+          "U": "68250/229",
+          "sha256": "a116616a14ead16f8cee63818c853bab631b538f07a66a9ac5ed9793de8aaad7",
+          "provenance": "external cutoff"
+        }
+      }
+    },
+    "Random-20-3-K2": {
+      "input_sha256": "d93b04458ccbecea2de300489035609ed9218cfcbb7ce56e602a202f6b075983",
+      "vehicles": 2,
+      "clock_sha256": "51cdc2ae31f3807113095bf0f3c14d45fb60f580fa6ea031064647ac0dd93cf4",
+      "verification_sha256": "2900fc2ce84f096b2bb549d68416caa1c3124b298f4c1e896c38d033568ae4d3",
+      "source": "paper_experiments/runs/t02/Random-20-3-K2/full/attempt-001",
+      "checkpoints": {
+        "60": {
+          "L": "208299/458",
+          "U": "104188/229",
+          "sha256": "479bd778fc10143cfa54375d138468b33e4da0185fe3228473eebb93f6045a3c",
+          "provenance": "external cutoff"
+        },
+        "180": {
+          "L": "208299/458",
+          "U": "104188/229",
+          "sha256": "479bd778fc10143cfa54375d138468b33e4da0185fe3228473eebb93f6045a3c",
+          "provenance": "external cutoff"
+        }
+      }
+    },
+    "Random-40-3-K3": {
+      "input_sha256": "06179a354a0eec1e3c10706b4b75736148caf9f9e510c0d26a9362b07b04eda0",
+      "vehicles": 3,
+      "clock_sha256": "a1fb8dc75d8fc9dae98d531a3bf9a240b17c252cd9217f20b798fd4678eb47fc",
+      "verification_sha256": "95e16d24047955d2be9778538c15a191b489a45824cded2890e89487f7747c3e",
+      "source": "paper_experiments/runs/t02/Random-40-3-K3/full/attempt-001",
+      "checkpoints": {
+        "60": {
+          "L": "1591769/4661",
+          "U": "1608725/4661",
+          "sha256": "c35e0d0714570a37b64b7a05b026adb5b7ac94d278b8e76a9bf304b11bbef141",
+          "provenance": "external cutoff"
+        },
+        "180": {
+          "L": "1599017/4661",
+          "U": "1606574/4661",
+          "sha256": "93554a889a2813d951dfc6e482b76636a51fc5a4771bb3c7a3228dc243ab2f55",
+          "provenance": "external cutoff"
+        }
+      }
+    },
+    "Syn-M40-Sparse-K3": {
+      "input_sha256": "7af991b7a284a301fe564103d0a9be1e1dc757b8df2c32d8a474c8ba4fd0afa6",
+      "vehicles": 3,
+      "clock_sha256": "97b6b037b45b323c9e7c24c7dffdadf388b192718c9cdd3570a67e9ad69481c9",
+      "verification_sha256": "61a72efc001ef2b29b42a5cf3e9f2faf9ab83aa8f10857575b6bd4078a68249f",
+      "source": "runs/system-test-f3b4a21-20261206/arms/m40-sparse-k3",
+      "checkpoints": {
+        "60": {
+          "L": "948885/1076",
+          "U": "527293/538",
+          "sha256": "b73ed14d9228400b66995a004cb5ec9af3af1ca07247cf65091e28f480f81b13",
+          "provenance": "external cutoff"
+        },
+        "180": {
+          "L": "948885/1076",
+          "U": "527293/538",
+          "provenance": "producer telemetry",
+          "progress_sha256": "f0bc01eae3cb8d134caa7a14d18b2bea67fc22b22389924d088873a3dd059117",
+          "elapsed": 172.537
+        }
+      }
+    },
+    "Paper-R1-K6": {
+      "input_sha256": "5c6a1dbab179c2605098a20d74533b792cf96a501a74d32afb181c88814b0b5a",
+      "vehicles": 6,
+      "clock_sha256": "42ed5a91766433780891d6cf8750d948179ae060a2fc9b586406044d37fe9bf6",
+      "verification_sha256": "55510f93680cbcda5e55d09b5b2048dca41dd70d06a6f74bc4ddb5ce7302e191",
+      "source": "paper_experiments/runs/t06/Paper-R1-K6/full/attempt-001",
+      "checkpoints": {
+        "60": {
+          "L": "1339137/2926",
+          "U": "392419/836",
+          "sha256": "a41de1dccb5c17edad18e5e9afdbc6ae6584979c153416bde86d9a686776f1c8",
+          "provenance": "external cutoff"
+        },
+        "180": {
+          "L": "1339137/2926",
+          "U": "5444435/11704",
+          "provenance": "producer telemetry",
+          "progress_sha256": "840920061208b2c96bd774d133c5b8974e119a0848a56b103463301228ec54fe",
+          "elapsed": 178.149
+        },
+        "300": {
+          "L": "1339137/2926",
+          "U": "678533/1463",
+          "sha256": "d5fb0856a1cf081c3cfec3cd0360d157ab3ad6c39320ce48186e49314f142ef9",
+          "provenance": "external cutoff"
+        }
+      }
+    },
+    "Syn-L100-Dense-K2": {
+      "input_sha256": "9cf6ca2e64991b677997c93396b95b37bfca365122c6699af616687b43a5b599",
+      "vehicles": 2,
+      "clock_sha256": "f2c493863060bb2ac8c46630335586a51a86069faa7cffe73972d04a633adb14",
+      "verification_sha256": "9a34ccbb2b50686289750002f5257a7938d3653d3315a4f6677ed622d86bee33",
+      "source": "runs/system-test-f3b4a21-20261206/arms/l100-dense-k2",
+      "checkpoints": {
+        "60": {
+          "L": "3319079/5233",
+          "U": "3699580/5233",
+          "sha256": "95a655107e6bc956ea0310398ee366968fd3ae6540035be3cb35db7d80119d2f",
+          "provenance": "external cutoff"
+        },
+        "180": {
+          "L": "3424590/5233",
+          "U": "3650595/5233",
+          "provenance": "producer telemetry",
+          "progress_sha256": "e7ca4efcee21463303111c9c665235944ce514617d15b838a75659b18c3770ad",
+          "elapsed": 175.116
+        },
+        "300": {
+          "L": "3453520/5233",
+          "U": "3634953/5233",
+          "sha256": "707050a57f67febac753ef62ab5d1d21cec500b38b9ac4c87e064a0dbf0d8b5d",
+          "provenance": "external cutoff"
+        }
+      }
+    },
+    "Open-A-K2": {
+      "input_sha256": "92f2de1a7587d5f31ac9b9345eca7185fb9cd84e46b2143b0679fc692fca8771",
+      "vehicles": 2,
+      "clock_sha256": "e18d59c18be71028461ea85b7182b009b7d39757afeb3a86b7afca9aba211d3b",
+      "verification_sha256": "50933b329f0f6c740a4c9e33252993a672f695d7c4948b672c43929d8b742889",
+      "source": "runs/fleet-path-disjunction-20261202/formal/arms/open-A-k2",
+      "checkpoints": {
+        "60": {
+          "L": "926769/2558",
+          "U": "543461/1279",
+          "sha256": "de49efc1b99bbf54e6f99a11a8cfc22b3341950cc3fe672f70803299f30b7d7e",
+          "provenance": "external cutoff"
+        },
+        "180": {
+          "L": "480687/1279",
+          "U": "538985/1279",
+          "provenance": "producer telemetry",
+          "progress_sha256": "06dab7f00a2dccbf5cf2048182bc2a73c0f49022c025f7760410048d69e8ee8f",
+          "elapsed": 179.45
+        },
+        "300": {
+          "L": "480687/1279",
+          "U": "537493/1279",
+          "sha256": "00676df4ca70a38eccdbf2770a617ed55362a84eec027c2785b625f45c38eccd",
+          "provenance": "external cutoff"
+        }
+      }
+    }
+  }
+}

@@ -1,13 +1,10 @@
 """Independent original-arc replay of route price bounds and threshold sets."""
 
 from array import array
-from fractions import Fraction
 from heapq import heapify, heappop, heappush
 
 from . import native as native_core
 from .original import integer, require, station
-from .packing import ceil_sqrt
-from .profiles import energy, inner_product, unlimited_profile
 
 
 def _distances(step, seeds, *, reverse=False, allow_depot=True):
@@ -182,35 +179,6 @@ def parse_price(graph, proof):
     return a, b, rent, bound
 
 
-def sector_interval(raw):
-    require(isinstance(raw, (list, tuple)) and len(raw) == 4, "invalid half-angle endpoints")
-    lo_num, lo_den, hi_num, hi_den = raw
-    lo = Fraction(integer(lo_num, "half-angle lower numerator"), integer(lo_den, "half-angle lower denominator", 1))
-    hi = Fraction(integer(hi_num, "half-angle upper numerator"), integer(hi_den, "half-angle upper denominator", 1))
-    require(0 <= lo <= hi <= 1, "half-angle sector outside [0,1] or reversed")
-    return lo, hi
-
-
-def _cosine(half_tangent):
-    square = half_tangent * half_tangent
-    return (1 - square) / (1 + square)
-
-
-def _sine(half_tangent):
-    return 2 * half_tangent / (1 + half_tangent * half_tangent)
-
-
-def _sector_wage(norm_square, projection, cosine, sine):
-    residual = norm_square - projection * projection
-    assert residual >= 0
-    # For integer m, comparing the true positive radical to integer m is
-    # equivalent to comparing its integer ceiling to m.
-    radical = ceil_sqrt(residual * (sine.numerator * cosine.denominator)**2)
-    numerator = cosine.numerator * projection * sine.denominator + radical
-    denominator = cosine.denominator * sine.denominator
-    return min(ceil_sqrt(norm_square), -(-numerator // denominator))
-
-
 def _rounds(graph, oracle, positive_weight):
     require(oracle["kind"] == "original-arc-ng-v1", "unsupported route-price evidence")
     require(integer(oracle["positive_bound"], "positive-part price bound") == positive_weight,
@@ -236,76 +204,20 @@ def _rounds(graph, oracle, positive_weight):
 
 
 class PriceReplay:
-    def __init__(self, network, a, b, rent, oracle, cache=None, *, metric="linear",
-                 covered_sector=None, native=None):
+    def __init__(self, network, a, b, rent, oracle, cache=None, *, native=None):
         self.network = network
-        require(metric in ("linear", "norm", "sector"), f"unknown route-price metric {metric!r}")
-        require(oracle.get("metric", "linear") == metric, "oracle and proof metrics differ")
-        self.metric = metric
-        self.covered_sector = covered_sector
-        self.discriminant = 4 * a * b
-        self.a, self.b = a, b
-        self.rent = rent
+        require(oracle.get("metric", "linear") == "linear", "expected a linear price oracle")
         self.weight = tuple(a * s + b * h - p
                             for s, h, p in zip(network.graph.supply, network.graph.population, rent))
         self.positive = tuple(max(0, x) for x in self.weight)
         self.relaxation = None
+        self.relaxation_spec = None
         self.cap = sum(self.positive[v] for v in network.nodes)
         self.options = _rounds(network.graph, oracle, sum(self.positive))
         self.cache = cache
         self.native = native
         self.native_calls = 0
         self.states = 0
-        self._norms = {}
-        self._profiles = {}
-        self.wage_sector = None
-        if metric == "sector":
-            self.wage_sector = sector_interval(oracle["sector"])
-            expected = covered_sector if covered_sector is not None else (Fraction(0), Fraction(1))
-            lo, hi = self.wage_sector
-            require(lo <= expected[0] and expected[1] <= hi, "oracle sector does not cover the certified leaf")
-            self.cosine, self.sine = _cosine(lo), _sine(hi)
-
-    def _signature(self, path):
-        graph = self.network.graph
-        return tuple((graph.supply[v], graph.population[v]) for v in path
-                     if graph.supply[v] or graph.population[v])
-
-    def _profile(self, path, roles):
-        if roles not in self._profiles:
-            self._profiles[roles] = unlimited_profile(roles)
-        return self._profiles[roles]
-
-    def _projection(self, profile):
-        return 2 * sum(min(self.a * quantity, self.b * people) for quantity, people in profile)
-
-    def wage(self, path):
-        """Independent uncapped profile wage; the linear wage bounds it on every path."""
-        if self.metric == "linear":
-            graph = self.network.graph
-            return sum(self.a * graph.supply[v] + self.b * graph.population[v] for v in path)
-        roles = self._signature(path)
-        if roles not in self._norms:
-            profile = self._profile(path, roles)
-            norm_square = self.discriminant * inner_product(profile, profile)
-            if self.metric == "sector":
-                wage = _sector_wage(norm_square, self._projection(profile), self.cosine, self.sine)
-            else:
-                wage = ceil_sqrt(norm_square)
-            self._norms[roles] = wage
-        return self._norms[roles]
-
-    def fleet_in_sector(self, paths):
-        if self.covered_sector is None:
-            return True
-        profiles = [self._profile(path, self._signature(path)) for path in paths]
-        norm_square = self.discriminant * energy(profiles)
-        if not norm_square:
-            return True
-        projection_square = sum(self._projection(profile) for profile in profiles)**2
-        lo, hi = map(_cosine, self.covered_sector)
-        return (projection_square * lo.denominator**2 <= norm_square * lo.numerator**2
-                and norm_square * hi.numerator**2 <= projection_square * hi.denominator**2)
 
     def _get_relaxation(self, penalties, masks):
         key = self.network, self.weight, penalties, masks
@@ -316,14 +228,18 @@ class PriceReplay:
             self.cache[:] = [key, relaxation]
         return relaxation
 
-    def prepare(self, target, *, for_catalog=False):
+    def prepare(self, target):
         """Use the best claimed round as a hint, independent of its claimed value."""
-        if self.cap <= target and not for_catalog:
+        if self.cap <= target:
             return "positive-part"
         if self.options and self.network.positive_steps:
             _, _, _, penalties, masks = self.options[0]
+            self.relaxation_spec = penalties, masks
+            # The independent native enumerator builds its own exact suffix table.
+            if self.native and native_core.supports(self.network, self.weight, penalties, masks, target+1):
+                return None
             self.relaxation = self._get_relaxation(penalties, masks)
-            if not for_catalog and self.relaxation.global_bound() <= target:
+            if self.relaxation.global_bound() <= target:
                 return "walk-relaxation"
         return None
 
@@ -332,29 +248,28 @@ class PriceReplay:
         network = self.network
         if self.cap < threshold:
             return
-        relaxation = self.relaxation
         weights, positive = self.weight, self.positive
-        if (self.native and relaxation
-                and native_core.supports(network, weights, relaxation.penalty, relaxation.masks, threshold)):
+        spec = self.relaxation_spec
+        if self.native and spec and native_core.supports(network, weights, *spec, threshold):
+            penalties, masks = spec
             self.native_calls += 1
 
             def counted(states):
                 self.states += states
 
-            candidates = native_core.core_paths(self.native, network, weights, relaxation.penalty,
-                                                relaxation.masks, threshold, counted)
+            candidates = native_core.core_paths(self.native, network, weights, penalties,
+                                                masks, threshold, counted)
             try:
-                for candidate in candidates:
-                    if self.metric == "linear" or self.wage(candidate) - sum(
-                        self.rent[v] for v in candidate
-                    ) >= threshold:
-                        yield candidate
+                yield from candidates
             finally:
                 candidates.close()
             return
+        relaxation = self.relaxation
+        if relaxation is None and spec is not None:
+            relaxation = self.relaxation = self._get_relaxation(*spec)
         path = []
 
-        def extend(node, previous, remaining, visited, net, available, loss, rent_paid):
+        def extend(node, previous, remaining, visited, net, available, loss):
             self.states += 1
             if net + available < threshold:
                 return
@@ -363,8 +278,7 @@ class PriceReplay:
                 if tail is None or net + tail + relaxation.penalty_total - loss < threshold:
                     return
             path.append(node)
-            if (net >= threshold and network.can_end(node, remaining)
-                    and (self.metric == "linear" or self.wage(path) - rent_paid >= threshold)):
+            if net >= threshold and network.can_end(node, remaining):
                 yield tuple(path)
             for need, duration, dest, bit in network.edges[node]:
                 if need > remaining:
@@ -372,11 +286,10 @@ class PriceReplay:
                 if not (visited & bit):
                     yield from extend(dest, node, remaining - duration, visited | bit,
                                       net + weights[dest], available - positive[dest],
-                                      loss + (relaxation.penalty[dest] if relaxation else 0),
-                                      rent_paid + self.rent[dest])
+                                      loss + (relaxation.penalty[dest] if relaxation else 0))
             path.pop()
 
         for root in network.roots:
             yield from extend(root, 0, network.graph.limit - network.depart[root], 1 << root,
                               weights[root], self.cap - positive[root],
-                              relaxation.penalty[root] if relaxation else 0, self.rent[root])
+                              relaxation.penalty[root] if relaxation else 0)

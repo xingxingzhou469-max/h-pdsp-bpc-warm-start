@@ -46,9 +46,12 @@ def _invalid_constant(value):
 
 def read_json(path):
     raw = Path(path).read_bytes()
-    data = json.loads(raw, parse_float=Fraction, parse_constant=_invalid_constant,
+    return decode_json(raw), hashlib.sha256(raw).hexdigest()
+
+
+def decode_json(raw):
+    return json.loads(raw, parse_float=Fraction, parse_constant=_invalid_constant,
                       object_pairs_hook=_unique_keys)
-    return data, hashlib.sha256(raw).hexdigest()
 
 
 @dataclass(frozen=True)

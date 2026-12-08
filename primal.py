@@ -1,232 +1,109 @@
-"""Original-graph fleet incumbent and shared route pool for exact search."""
+"""Budgeted adapter from the shared BPC pool to the route and fleet search."""
 
-from collections.abc import Mapping
-import ctypes as c
-from functools import lru_cache
-from math import gcd, isfinite
+from collections import deque
+from fractions import Fraction
 from operator import index
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-from weakref import finalize
+from time import monotonic
 
-_SOURCE = Path(__file__).resolve().parent / "primal_src" / "search.cpp"
-_BINARY = _SOURCE.with_name("search.so")
-_INT_PTR = c.POINTER(c.c_int)
-_WIDE_PTR = c.POINTER(c.c_int64)
-_PRICE_PTR = c.POINTER(c.c_double)
-_TIME_TEST = c.CFUNCTYPE(c.c_int, _INT_PTR, c.c_int)
-_CANDIDATE = c.CFUNCTYPE(None, _INT_PTR, c.c_int)
+from graph_model import witness
+from primal_native import Primal as NativePrimal
+from strongroot.integer_master import IntegerColumns
 
 
-def build_native():
-    """Build the independent C++ search library when its source changes."""
-    if _BINARY.exists() and _BINARY.stat().st_mtime_ns >= _SOURCE.stat().st_mtime_ns:
-        return _BINARY
-    with tempfile.NamedTemporaryFile(prefix="primal-build-", dir=_SOURCE.parent, delete=False) as tmp:
-        output = Path(tmp.name)
-    try:
-        subprocess.run(
-            [os.environ.get("CXX", "c++"), "-std=c++17", "-O3", "-shared", "-fPIC",
-             str(_SOURCE), "-o", str(output)],
-            check=True, capture_output=True, text=True,
-        )
-        output.replace(_BINARY)
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"native fleet search compilation failed: {error.stderr}") from error
-    finally:
-        output.unlink(missing_ok=True)
-    return _BINARY
-
-
-@lru_cache(maxsize=1)
-def _library():
-    lib = c.CDLL(str(build_native()))
-    declarations = {
-        "primal_new": (c.c_void_p, c.c_int, c.c_int, c.c_int64, c.c_int64,
-                       _WIDE_PTR, _WIDE_PTR, _WIDE_PTR, _TIME_TEST, _CANDIDATE),
-        "primal_free": (None, c.c_void_p),
-        "primal_offer": (c.c_int, c.c_void_p, _INT_PTR, c.c_int, c.c_int),
-        "primal_step": (None, c.c_void_p, c.c_double, _PRICE_PTR),
-        "primal_read": (c.c_int, c.c_void_p, _INT_PTR),
-        "primal_seeds": (c.c_int, c.c_void_p, _INT_PTR, c.c_int, c.c_int),
-    }
-    for name, (result, *args) in declarations.items():
-        function = getattr(lib, name)
-        function.restype = result
-        function.argtypes = args
-    return lib
-
-
-def _field(graph, name):
-    return graph[name] if isinstance(graph, Mapping) else getattr(graph, name)
-
-
-def _scaled(values):
-    """Use exact common units unless the aggregate exceeds the native workspace."""
-    unit = gcd(*values) or 1
-    quotient = [value // unit for value in values]
-    shift = max(0, sum(quotient).bit_length() - 50)
-    if shift:
-        quotient = [max(1, value >> shift) if value else 0 for value in quotient]
-    return quotient, unit << shift, not shift
-
-
-def _paths(buffer, size):
-    routes = []
-    cursor = 0
-    while cursor < size:
-        end = cursor + 1 + buffer[cursor]
-        routes.append(buffer[cursor + 1:end])
-        cursor = end
-    return routes
-
-
-def _packed(routes):
-    values = []
-    for route in routes:
-        path = [index(node) for node in route]
-        values.extend((len(path), *path))
-    return (c.c_int * len(values))(*values)
+def diverse_seeds(g, primal, limit=320):
+    """Keep the incumbent's best columns and diversify the rest by first supplier."""
+    limit = index(limit)
+    if limit <= 0:
+        return []
+    candidates = primal.seeds(4200 + g["vehicles"])
+    head = g["supply"]
+    elite = min(limit, max(g["vehicles"], min(24, limit // 4)))
+    chosen = [list(path) for path in candidates[:elite]]
+    seen = {frozenset(path) for path in chosen}
+    by_supplier = {}
+    for path in candidates[elite:]:
+        occupied = frozenset(path)
+        if occupied in seen:
+            continue
+        seen.add(occupied)
+        first = next((node for node in path if head[node]), 0)
+        by_supplier.setdefault(first, []).append(path)
+    groups = deque(iter(paths) for paths in by_supplier.values())
+    while groups and len(chosen) < limit:
+        group = groups.popleft()
+        path = next(group, None)
+        if path is not None:
+            chosen.append(list(path))
+            groups.append(group)
+    return chosen
 
 
 class Primal:
-    """Maintain an incumbent and search pool across bounded advance calls.
+    SHARE = .28
 
-    Paths are depot-free station sequences. Incoming columns are checked on the
-    original graph. The restricted packing and route moves supply feasible
-    candidates only; the surrounding exact search owns all upper bounds.
-    """
+    def __init__(self, graph, pool, end, observe=None):
+        self.g, self.pool, self.end = graph, pool, end
+        self.observe = observe
+        self.start = monotonic()
+        self.seconds = 0.
+        self.repairs = self.mip_calls = 0
+        self.improvements = []
+        self.routes = ()
+        self.value = 0
+        self.native = None
+        self.sent = 0
+        self.integer = IntegerColumns(pool,observe)
+        self.mip_cursor = 0
+        s,h = sum(graph['supply']),sum(graph['population'])
+        self.a = max(1,round(Fraction(2**24,max(1,s))))
+        self.b = max(1,round(Fraction(2**24,max(1,h))))
 
-    def __init__(self, g):
-        stock = [index(v) for v in _field(g, "supply")]
-        people = [index(v) for v in _field(g, "population")]
-        service = [index(v) for v in _field(g, "service")]
-        travel = [[index(v) for v in row] for row in _field(g, "travel")]
-        limit = index(_field(g, "limit"))
-        capacity = index(_field(g, "capacity"))
-        vehicles = index(_field(g, "vehicles"))
-        self.n = n = len(stock)
-        if not n or not (len(people) == len(travel) == len(service) == n
-                         and all(len(row) == n for row in travel)):
-            raise ValueError("primal graph arrays must use depot-inclusive indexing")
-        if min([capacity, limit, vehicles, *stock, *people, *service]) < 0 or any(
-            min(row) < 0 for row in travel
-        ):
-            raise ValueError("primal graph requires nonnegative integer data")
-        if stock[0] or people[0] or service[0] or any(s and h for s, h in zip(stock, people)):
-            raise ValueError("primal graph requires disjoint station roles and a zero-role depot")
-        self._vehicles = min(n - 1, vehicles)
-        stock = [min(v, capacity) for v in stock]
-        capacity = min(capacity, sum(stock))
-        (native_capacity, *native_stock), stock_unit, exact_stock = _scaled([capacity, *stock])
-        native_people, people_unit, exact_people = _scaled(people)
-        self._price_unit = stock_unit * people_unit
-        original = [[travel[u][v] + service[v] for v in range(n)] for u in range(n)]
-        bounded = [[min(limit + 1, value) for value in row] for row in original]
-        time_unit = gcd(limit, *(v for row in bounded for v in row)) or 1
-        clock_limit = limit // time_unit
-        shift = max(0, ((n + 3) * (clock_limit + 1)).bit_length() - 61)
-        native_limit = clock_limit >> shift
-        native_time = [
-            (value // time_unit) >> shift if value <= limit else native_limit + 1
-            for row in bounded for value in row
-        ]
+    def offer_paths(self, paths, source="catalogue"):
+        paths = [tuple(p) for p in paths if p]
+        value,_ = witness(self.g,paths)
+        if self.observe is not None:
+            self.observe(paths)
+        self.pool.add(paths)
+        if value>self.value:
+            self.routes = tuple(self.pool.ids[p] for p in paths)
+            self.value = value
+            self.improvements.append(dict(source=source,value=value,elapsed=monotonic()-self.start))
+            if self.native is not None:
+                self.native.offer_fleet(paths)
+        return value
 
-        def original_time(path, length):
-            last = 0
-            elapsed = 0
-            for j in range(length):
-                node = path[j]
-                elapsed += original[last][node]
-                last = node
-            return not length or elapsed + original[last][0] <= limit
-
-        self._original_time = original_time
-        self._exact_time = _TIME_TEST(original_time) if shift else _TIME_TEST()
-        self._exact_best = None
-        exact_callback = _CANDIDATE()
-        if not (exact_stock and exact_people):
-            from model import energy, route_profile
-
-            exact_graph = dict(supply=stock, population=people, capacity=capacity)
-            best = self._exact_best = {"score": 0, "routes": [], "error": None}
-
-            def score_fleet(buffer, length):
-                try:
-                    paths = _paths(buffer, length)
-                    score = energy(atom for path in paths for atom in route_profile(exact_graph, path))
-                    if score > best["score"]:
-                        best.update(score=score, routes=paths)
-                except Exception as error:
-                    best["error"] = error
-
-            exact_callback = _CANDIDATE(score_fleet)
-        self._exact_callback = exact_callback
-        self._lib = _library()
-        self._state = self._lib.primal_new(
-            n, self._vehicles, native_limit, native_capacity,
-            (c.c_int64 * n)(*native_stock), (c.c_int64 * n)(*native_people),
-            (c.c_int64 * (n*n))(*native_time), self._exact_time, exact_callback,
-        )
-        self._close = finalize(self, self._lib.primal_free, self._state)
-
-    def _validated(self, routes):
-        valid = []
-        for route in routes:
-            path = [index(node) for node in route]
-            if len(path) != len(set(path)) or any(not 0 < node < self.n for node in path):
-                raise ValueError("primal column has invalid or repeated stations")
-            if not self._original_time(path, len(path)):
-                raise ValueError("primal column exceeds the original route time limit")
-            if path:
-                valid.append(path)
-        return valid
-
-    def offer_fleet(self, routes):
-        """Validate and offer a complete, station-disjoint incumbent candidate."""
-        packed = _packed(self._validated(routes))
-        if not self._lib.primal_offer(self._state, packed, len(packed), 1):
-            raise ValueError("primal fleet violates station disjointness or vehicle count")
-
-    def advance(self, seconds, columns=(), prices=None):
-        """Import routes and return the best fleet found so far, using the given time slice."""
-        if not isfinite(seconds) or seconds < 0:
-            raise ValueError("primal search duration must be finite and nonnegative")
-        routes = self._validated(columns)
-        if routes:
-            packed = _packed(routes)
-            if not self._lib.primal_offer(self._state, packed, len(packed), 0):
-                raise ValueError("original graph column could not enter primal search")
-        if prices is None:
-            prices = [0] * self.n
-        if len(prices) != self.n:
-            raise ValueError("primal prices must include depot slot 0")
-        max_price = 10**30 * self._price_unit
-        native_prices = [max(-max_price, min(max_price, index(p))) / self._price_unit for p in prices]
-        self._lib.primal_step(self._state, float(seconds), (c.c_double * self.n)(*native_prices))
-        if self._exact_best is not None:
-            if self._exact_best["error"] is not None:
-                raise self._exact_best["error"]
-            return [route.copy() for route in self._exact_best["routes"]]
-        buffer = (c.c_int * (self.n + self._vehicles))()
-        return _paths(buffer, self._lib.primal_read(self._state, buffer))
-
-    def seeds(self, limit=32, forbidden=()):
-        """Return known routes for original-graph repricing, optionally avoiding stations."""
-        limit = index(limit)
-        if limit <= 0:
-            return []
-        blocked = set(forbidden)
-        capacity = min(limit, 4200 + self._vehicles)
-        if blocked:
-            capacity = 4200 + self._vehicles
-        buffer = (c.c_int * (self.n * capacity))()
-        size = self._lib.primal_seeds(self._state, buffer, len(buffer), capacity)
-        routes = _paths(buffer, size)
-        if self._exact_best is not None:
-            exact = self._exact_best["routes"]
-            known = {tuple(path) for path in exact}
-            routes = [*exact, *(path for path in routes if tuple(path) not in known)]
-        return [route for route in routes if blocked.isdisjoint(route)][:limit]
+    def improve(self, max_end, bootstrap=False, point=(0,0), root_round=False):
+        now = monotonic()
+        total = self.SHARE*(self.end-self.start)-self.seconds
+        accrued = self.SHARE*(now-self.start)+.86-self.seconds
+        span = min(total,max_end-now,self.end-now)
+        if not root_round:
+            span = min(span,accrued,1.8)
+        run_mip = not bootstrap and (self.repairs % 2 == 1)
+        if span < (.76 if run_mip else .38):
+            return False
+        deadline = now+span
+        if self.native is None:
+            self.native = NativePrimal(self.g,self.observe)
+            if self.routes:
+                self.native.offer_fleet(self.pool.paths[i] for i in self.routes)
+        count = len(self.pool.paths)
+        stop = min(count,self.sent+300)
+        pending = self.pool.paths[self.sent:stop]
+        self.sent = stop
+        previous = self.value
+        self.repairs += 1
+        ils_time = span-.055 if (bootstrap or not run_mip) else .45*span
+        self.offer_paths(self.native.advance(max(.02,ils_time),pending),'ILS')
+        self.pool.add(diverse_seeds(self.g,self.native,320 if bootstrap else 180))
+        if run_mip:
+            pool_end = len(self.pool.paths)
+            for route_id in range(self.mip_cursor,pool_end):
+                self.integer.add(route_id)
+            self.mip_cursor = pool_end
+            if (remaining := deadline-monotonic()) > .12:
+                self.mip_calls += 1
+                incumbent = [self.pool.paths[i] for i in self.routes]
+                self.offer_paths(self.integer.search(incumbent,point,remaining-.02),'set packing')
+        self.seconds += monotonic()-now
+        return self.value>previous

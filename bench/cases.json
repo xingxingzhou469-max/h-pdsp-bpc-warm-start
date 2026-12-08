@@ -1,0 +1,144 @@
+[
+  {
+    "case": "hfb-a4",
+    "graph": "hfb-a4.json",
+    "sha256": "cd698968c9fea0c3995ef347182aba0e048e9890cc793d4c931c600ee8e9348c",
+    "vehicles": 1,
+    "marks": [
+      60
+    ],
+    "truth": null,
+    "group": "inventory"
+  },
+  {
+    "case": "latet-2209",
+    "graph": "latet-2209.json",
+    "sha256": "8e86d2fd00fbde18df732ee6caa38b874ff5bc6e8a68a0ab39c393193da1c60f",
+    "vehicles": 1,
+    "marks": [
+      60
+    ],
+    "truth": null,
+    "group": "inventory"
+  },
+  {
+    "case": "latet-1908",
+    "graph": "latet-1908.json",
+    "sha256": "eb60c8a610eb6d34574cf7fbea34c9cd31170e5581bff699ed041de66e660b4d",
+    "vehicles": 1,
+    "marks": [
+      60
+    ],
+    "truth": null,
+    "group": "inventory"
+  },
+  {
+    "case": "Syn-S08-Sparse-K2",
+    "graph": "s08-sparse-k2.json",
+    "sha256": "a83e8ae3e4e99c088da82132ba0a78cad4bdcc90250d51e84786f9e0a8db6af5",
+    "vehicles": 2,
+    "marks": [
+      60
+    ],
+    "truth": "12460/29",
+    "group": "pair"
+  },
+  {
+    "case": "Syn-S08-Dense-K2",
+    "graph": "s08-dense-k2.json",
+    "sha256": "c176fc7e9ae01b1871cf5b393e81dab2121e37fae9b53c65b98178fd396faa97",
+    "vehicles": 2,
+    "marks": [
+      60
+    ],
+    "truth": "146500/197",
+    "group": "pair"
+  },
+  {
+    "case": "Random-20-3",
+    "graph": "random-20-3.json",
+    "sha256": "d93b04458ccbecea2de300489035609ed9218cfcbb7ce56e602a202f6b075983",
+    "vehicles": 1,
+    "marks": [
+      60,
+      180
+    ],
+    "truth": "65352/229",
+    "group": "pair"
+  },
+  {
+    "case": "Random-20-3-K2",
+    "graph": "random-20-3.json",
+    "sha256": "d93b04458ccbecea2de300489035609ed9218cfcbb7ce56e602a202f6b075983",
+    "vehicles": 2,
+    "marks": [
+      60,
+      180
+    ],
+    "truth": null,
+    "group": "pair"
+  },
+  {
+    "case": "Random-40-3-K3",
+    "graph": "random-40-3.json",
+    "sha256": "06179a354a0eec1e3c10706b4b75736148caf9f9e510c0d26a9362b07b04eda0",
+    "vehicles": 3,
+    "marks": [
+      60,
+      180
+    ],
+    "truth": null,
+    "group": "pair"
+  },
+  {
+    "case": "Syn-M40-Sparse-K3",
+    "graph": "m40-sparse-k3.json",
+    "sha256": "7af991b7a284a301fe564103d0a9be1e1dc757b8df2c32d8a474c8ba4fd0afa6",
+    "vehicles": 3,
+    "marks": [
+      60,
+      180
+    ],
+    "truth": null,
+    "group": "pair"
+  },
+  {
+    "case": "Paper-R1-K6",
+    "graph": "paper-R1-k6.json",
+    "sha256": "5c6a1dbab179c2605098a20d74533b792cf96a501a74d32afb181c88814b0b5a",
+    "vehicles": 6,
+    "marks": [
+      60,
+      180,
+      300
+    ],
+    "truth": null,
+    "group": "pair"
+  },
+  {
+    "case": "Syn-L100-Dense-K2",
+    "graph": "l100-dense-k2.json",
+    "sha256": "9cf6ca2e64991b677997c93396b95b37bfca365122c6699af616687b43a5b599",
+    "vehicles": 2,
+    "marks": [
+      60,
+      180,
+      300
+    ],
+    "truth": null,
+    "group": "pair"
+  },
+  {
+    "case": "Open-A-K2",
+    "graph": "open-A-k2.json",
+    "sha256": "92f2de1a7587d5f31ac9b9345eca7185fb9cd84e46b2143b0679fc692fca8771",
+    "vehicles": 2,
+    "marks": [
+      60,
+      180,
+      300
+    ],
+    "truth": null,
+    "group": "pair"
+  }
+]

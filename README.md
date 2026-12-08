@@ -1,58 +1,38 @@
-# 多车 H-PDSP 精确求解与独立证书
+# H-PDSP 精确 BPC
 
-多辆车从同一个仓库出发，到供给站取货，再向不同人口规模的机构配送。求解器同时决定车辆路线和各站装卸量，最大化兼顾配送总量与人均公平性的分数 $Q(1-G)$。所有机构的人口都计入公平分数，包括没有收到货的机构。 [原问题](https://doi.org/10.1287/opre.2018.1751) · [多车模型](https://doi.org/10.1287/trsc.2019.0916)
+从原始有向图构造一棵站点和原弧分支树。全局线性支撑、有序截流支撑与节点定价提供严格上界；每条下界见证都使用物理可行的原图路线和精确水填。求解器按墙钟预算发布可独立复验的区间，区间两端相等即为原图证优。
 
-求解结果给出可行分数 $L$、全局上界 $U$、实际车队和上界证书。$L=U$ 时严格证优。限时结束时若两端仍有差距，输出当前已证区间。
+## 构建与运行
 
-## 先复验一个五人例子
-
-两支独立线路各由一辆车执行。其中一辆送 4 单位给 3 人，另一辆送 1 单位给 2 人。仅用 Python 3 标准库即可复算随仓库提供的证书，得到 `L = U = 4`。
+需要 Python 3.13，以及支持 C++17 和 128 位整数的 Clang 或 GCC。用具备 NumPy、SciPy 和 HiGHS 的 Python 运行求解器。独立核验只使用 Python 标准库与本目录内构建的独立 C++ 核。
 
 ```sh
-python3 -B -S verify.py check examples/split-imbalance.json examples/split-imbalance.proof.json
+python3 -m pip install -r requirements.txt
+./build.sh
+python3 -B tree.py bench/inputs/s08-sparse-k2.json --seconds 60 --output certificate.json
+python3 -B -S verify_tree.py bench/inputs/s08-sparse-k2.json certificate.json --receipt replay.json
+python3 -B test_primitives.py
 ```
 
-核验器重新检查原图、每辆车的站序、时限、载重和装卸量，再按原始公平公式计算可行分数，并独立重建上界。
+输入 JSON 包含 `supply`、`population`、`service`、`travel`、`capacity` 和 `limit`。仓库为节点 0，禁止使用的原弧填 `null`。库存、人口和时间可用整数、十进制数或有理数字符串。车辆数取输入的 `vehicles`，缺省为 1。若由命令行提供 `--vehicles`，两端均须与图中已有车辆数一致。
 
-## 编译并求解一个新实例
+`tree.py` 把最新证书原子写入 `--output`，并在标准输出给出证书和事件。根、子节点原生定价若超出整数或工作空间范围，事件 `pricing_unavailable` 记录原因。节点保留已经验证的界，精确分支继续。根网格最多 2500 万个点，16 字节每点，采用一次性计数预分配。两轴必须可用带符号 32 位整数表示，行系数在进入内核前检查。
 
-以下命令使用 Python 3.13 和支持 C++17 的编译器。`CXX` 可指定编译器，默认使用 `c++`。
+## 库存粗化与证书含义
+
+超出根网格库存预算时，先求最小正整数步长 (M)。用原库存单位向上取整每站的有效库存及车容，并对所得整数重新约分。人口、服务时间、原弧、限时、车辆数与其他输入字节均保留。人口轴或供应站数量使最小网格仍超限时，入口给出明确的范围错误。
+
+同一棵树给开放叶提供粗库存上界，按库存单位的整数比例换算成原图界。目录闭合与固定原弧终端分别复算原库存叶值。候选车队以原图水填保留最佳原图见证。粗图上的最优值可以高于原图，仅当原图前沿上界等于原图见证值时写入 `optimal: true`。
+
+独立核验从原始输入重算库存单位和最小合法步长，检查两份 SHA-256、获准替换的库存值、原图见证、粗图价格与树的每个叶。证书把 `catalogue_leaves` 和 `terminal_leaves` 分开计数。目录是预算受控的精确闭合，终端由互补分支固定原弧后直接重建。首次根移交界 `first_root_upper` 在随后证书中固定，`root_upper` 会随全局切波收紧。
+
+## 冷启动复验
 
 ```sh
-python3.13 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-sh build.sh
-
-python solve.py examples/open-B-k4.json --seconds 10 --out output/open-B-k4
-python -B -S verify.py check examples/open-B-k4.json output/open-B-k4/current.json \
-  --native audit_src/timed_core --native-flow audit_src/timed_flow
+python3 -B bench/cold_run.py
+python3 -B -S bench/verify_release.py
 ```
 
-每次求解使用新的 `--out` 目录。`current.json` 保存最近完整发布的证书，`progress.jsonl` 保存搜索进度。`--seconds` 是协作式时限，正在执行的操作结束后才检查时限。省略该参数时继续搜索直至证优，稠密大图的时间和内存开销可能很高。核验时也可以省略两个 `--native` 参数，以纯 Python 运行。
+注册的 12 例输入和历史对照回执均在 `bench/`。实验按注册顺序单槽运行，每例使用新进程和单数值线程。外部监督器用墙钟和单调钟取较大值截取已收到的证书。要保留既有回执，给冷跑传入新的 `--out` 名称，并给核验传入对应的 `--run`。
 
-## 输入和输出
-
-- 输入为 JSON，仓库索引固定为 `0`。`supply`、`population`、`service` 是含仓库的数组，仓库对应项为 `0`。供给站和配送机构各承担一种角色，两项均为 `0` 的站可供中转。
-- `travel[i][j]` 是原始有向弧耗时，`null` 表示无弧。`capacity` 是单车容量，`limit` 是单车时限，包含装卸服务和回仓时间。车辆同型、同仓，全车队每个非仓站最多访问一次，允许零量过站。
-- `vehicles` 是最多使用的车辆数。原图未写车数时，可在求解和核验命令中都加 `--vehicles K`，求解默认使用一辆车。若要求首站取货、末站送货，可将仓库至非供给站和非机构至仓库的弧设为 `null`。 [两种端点约定](PROOF.md#1-原问题和计分单位)
-- 证书的 `L` 和 `U` 是原题分数的精确分数字符串。`witness` 中的 `nodes` 省略仓库，`amounts` 以计算得到的库存公因子为单位，正数在供给站表示取货、在机构表示送货。`proof` 保存用来重建全局上界的证据。
-
-## 算法与复现数据
-
-固定一条路线后，用带车容的库存流最小割计算最优分配曲线。合并各车的曲线即可算出整支车队的公平分数。求解器针对仍可能提高分数的库存、人口组合，在原图上验证路线定价及站点互斥约束，并把找到的真实路线送回车队组合搜索。数学证明给出了每类上界、物理路线枚举的完备性和适用范围。 [数学推导](PROOF.md) · [主搜索](engine.py) · [独立核验](verify.py)
-
-| 示例 | 非仓站 | 车辆上限 | 已复验区间 $[L,U]$ |
-| --- | ---: | ---: | --- |
-| [五人例子](examples/split-imbalance.json) | 4 | 2 | $[4,4]$ |
-| [B 四车](examples/open-B-k4.json) | 100 | 4 | $[5884974/5885,5884974/5885]$ |
-| [A 两车](examples/open-A-k2.json) | 100 | 2 | $[978609/2558,537466/1279]$ |
-
-三张图均为自建数据。B 四车严格证优。A 两车的区间采用事后核验得到的上界，可证差距约为 9.84%。可直接复验两份归档证书。
-
-```sh
-python3 -B -S verify.py check examples/open-B-k4.json examples/open-B-k4.proof.json
-python3 -B -S verify.py check examples/open-A-k2.json examples/open-A-k2.proof.json
-```
-
-`python3 -B -S truth_small.py` 用小规模真值枚举核对连续装卸、公平目标与证书逻辑。
+源代码为统一精确 BPC 实现，集成强根线性/有序截流支撑、自适应 `P+C` 与分支树交替、工作集列管理、原弧/站点有限分支树、库存粗化以及无求解器独立精确核验。
