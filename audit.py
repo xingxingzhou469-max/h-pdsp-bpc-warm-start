@@ -1,50 +1,37 @@
 """Normalize an original graph and independently replay signed pricing bounds."""
 
-from fractions import Fraction as F
 from hashlib import sha256
 import json
-from math import gcd, lcm
 from pathlib import Path
 import subprocess
 
 HERE = Path(__file__).resolve().parent
 
 
-def scale(values):
-    den = lcm(*(q.denominator for q in values))
-    integers = [int(q * den) for q in values]
-    factor = gcd(*integers) or 1
-    return [i // factor for i in integers], F(factor, den)
-
-
 class Original:
-    def __init__(self, blob, data, vehicles=None):
+    def __init__(self, blob, graph):
         self.digest = sha256(blob).hexdigest()
-        self.K = data.get('vehicles', 1) if vehicles is None else vehicles
-        assert type(self.K) is int and self.K >= 0 and data.get('vehicles', self.K) == self.K
-        cap, t = F(data['capacity']), F(data['limit'])
-        allocation, self.stock_unit = scale([cap, *[min(cap, F(x)) for x in data['supply']]])
-        self.cap, *self.stock = allocation
-        self.population, self.population_unit = scale(list(map(F, data['population'])))
-        assert not any(s and h for s, h in zip(self.stock, self.population))
-        n = len(self.stock)
-        clock, self.time_unit = scale([t, *map(F, data['service']),
-                                     *[t+1 if x is None else F(x) for row in data['travel'] for x in row]])
-        self.time = clock[0]
-        self.clock = [[clock[1+j] + clock[n+1+i*n+j] for j in range(n)] for i in range(n)]
-        self.n = n
+        self.K = graph.raw_vehicles
+        self.cap, self.stock, self.stock_unit = graph.capacity, graph.supply, graph.stock_unit
+        self.population, self.population_unit = graph.population, graph.population_unit
+        self.time, self.time_unit, self.clock = graph.limit, graph.time_unit, graph.step
+        self.n = graph.n
 
 
-def replay_price(domain, proof, cap, *, roads, required, seconds=6, triples=()):
+def replay_price(domain, proof, cap, *, roads, required, seconds=15, triples=()):
     n = domain.n
     cost, horizon = roads
     assert type(horizon) is int and 0 <= horizon < 2**31 - 1, "native audit horizon outside signed int range"
-    assert all(0 <= t <= horizon+1 for row in cost for t in row)
-    weights = proof['wage']
-    a, b, c, p, q = (weights[v] for v in ('a', 'b', 'c', 'numerator', 'denominator'))
-    values = [q*(a*s+b*h)-d for s, h, d in zip(domain.stock, domain.population, proof['rents'], strict=True)]
-    assert proof['rents'][0] == 0 and (cap >= 0 or required[1] >= 0)
-    width = proof['width']
+    assert all(type(t) is int and 0 <= t <= horizon+1 for row in cost for t in row)
+    assert type(seconds) is int and 0 < seconds <= 2**31-1
+    assert type(cap) is int and (cap >= 0 or required[1] >= 0)
+    a, b, c, p, q = (proof['wage'][v] for v in ('a', 'b', 'c', 'numerator', 'denominator'))
+    rent, width = proof['rents'], proof['width']
+    assert all(type(x) is int for x in (a, b, c, p, q)) and q > 0 and c >= 0 and p >= 0
+    assert all(type(r) is int and r >= 0 for r in rent) and rent[0] == 0
+    assert type(width) is int and 0 <= width <= 8
+    assert all(len(row) == 4 and all(type(x) is int for x in row) for row in triples)
+    values = [q*(a*s+b*h)-d for s, h, d in zip(domain.stock, domain.population, rent, strict=True)]
     memory = [[], *[sorted((v for v in range(1, n) if v != u and (cost[u][v] <= horizon or cost[v][u] <= horizon)),
                            key=lambda v: (min(cost[u][v], cost[v][u]), cost[u][v] + cost[v][u], v))[:width]
                    for u in range(1, n)]]

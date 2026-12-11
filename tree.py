@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass, field
 from fractions import Fraction as F
 from functools import lru_cache
+from heapq import heappush, heapreplace
 import json
 from pathlib import Path
 from statistics import median
@@ -16,10 +17,11 @@ for key in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','HIGHS_NU
     os.environ[key] = '1'
 
 from branching import Reliability
+from certificate_json import dumps as dump_certificate
 from graph_model import NativeRangeError, STATION, check_grid, energy, route_profile, upper_view, witness
 from master import Pool, RestrictedMaster
 from primal import Primal
-from pricing import NO_ROUTE, OriginalArcs, PriceWorker, Wage, edges, quote
+from pricing import NO_ROUTE, PRICE_TABLE_LIMIT, OriginalArcs, PriceWorker, TableWork, Wage, edges, quote
 from projection import Projection, cut_charge, site_domain
 from strongroot import Root
 
@@ -54,14 +56,7 @@ def physical_paths(domain, effort):
     t = domain.limit
     cost = domain.cost
     # Shortest return times only prune; every retained route uses original arcs.
-    back = [t+1]*n
-    back[0] = 0
-    unsettled = set(range(n))
-    while unsettled:
-        u = min(unsettled, key=back.__getitem__)
-        unsettled.remove(u)
-        for v in unsettled:
-            back[v] = min(back[v], back[u]+cost[v][u])
+    back = domain.return_times
     stack = [(0, t, 0, ())]
     paths, visits = [], 0
     while stack and visits < effort:
@@ -122,18 +117,29 @@ class Node:
     bases: dict = field(default_factory=dict)
     fits: dict = field(default_factory=dict)
     ancestors: tuple = ()
+    projection_version: int = -1
+    point_rows: int = 0
 
     def proof(self):
-        out = {'upper': self.upper, 'rows': self.rows, 'enumeration': self.complete}
-        if self.complete and self.original_upper is not None:
-            out['original_upper'] = self.original_upper
-        if self.split is not None:
-            event, left, right = self.split
-            out['split'] = [event, left.proof(), right.proof()]
-        return out
+        proof = {}
+        pending = [(self, proof)]
+        while pending:
+            node, out = pending.pop()
+            out.update(upper=node.upper, rows=node.rows, enumeration=node.complete)
+            if node.complete and node.original_upper is not None:
+                out['original_upper'] = node.original_upper
+            if node.split is not None:
+                event, left, right = node.split
+                left_proof, right_proof = {}, {}
+                out['split'] = [event, left_proof, right_proof]
+                pending.extend(((right, right_proof), (left, left_proof)))
+        return proof
 
 
 class Search:
+    CG_BATCH = 32
+    CG_REOPTS = 5
+
     def __init__(self, graph, unit, people_unit, digest, end, view=None):
         self.g,self.unit,self.people_unit,self.digest,self.end = graph,unit,people_unit,digest,end
         self.K = graph['vehicles']
@@ -176,7 +182,11 @@ class Search:
         self.root_prices = self.root_flow = 0
         self.root_work = None
         self.root_epoch = 0
+        self.global_version = 0
         self.pool_skips = self.cutoff_hits = self.returned_columns = self.pricing_trials = 0
+        self.reintroduced_columns = self.cg_rounds = self.cutoff_reopts = 0
+        self.deferred_wages = set()
+        self.table_rate = 250_000_000.
 
     @property
     def best(self):
@@ -233,12 +243,22 @@ class Search:
         if row is not None:
             rows = (*rows,row)
         ceiling,cell = self.project(rows,no,yes,node.upper,self.best)
-        if row is not None and ceiling < node.upper:
-            node.rows.append(row)
-            self.retained_rows += 1
+        if row is not None:
+            moves_peak = False
+            if ceiling == node.upper and cell not in ((0,0),node.point) and node.point_rows < 2:
+                limit = self.project.cutoff(node,Wage(**row['wage']),row['rent'],row['triples'])
+                moves_peak = limit is not None and row['residual'] < limit
+            if ceiling < node.upper or moves_peak:
+                node.rows.append(row)
+                node.point_rows += int(moves_peak)
+                self.retained_rows += 1
+            else:
+                self.profile['project'] += monotonic()-started
+                return
         node.upper = min(node.upper,ceiling)
         if cell != (0,0):
             node.point = cell
+        node.projection_version = self.global_version
         self.profile['project'] += monotonic()-started
 
     def snapshot(self, leaves):
@@ -252,7 +272,7 @@ class Search:
         packet = dict(schema='strong-root-fleet-tree/v1',graph_sha256=self.digest,vehicles=self.raw_k,
                       root_upper=root,first_root_upper=first_root,root_ready=first_root is not None,
                       root_rows=self.global_proofs,L=str(lo*norm),U=str(upper*norm),
-                      L_E=str(lo*raw),U_E=str(upper*raw),witness=plans,tree=self.root.proof(),
+                      L_E=str(lo*raw),U_E=str(upper*raw),optimal=lo==upper,witness=plans,tree=self.root.proof(),
                       catalogue_leaves=sum(n.complete=='catalogue' for n in leaves),
                       terminal_leaves=sum(n.complete=='terminal' for n in leaves))
         if not self.view:
@@ -271,103 +291,180 @@ class Search:
         if remaining<.027:
             return None
         key = wage,cuts
-        saved = node.fits.get(key)
-        if saved is not None and saved[0]==len(self.pool.paths):
-            return saved[1]
         if wage not in self.masters:
             self.masters[wage] = RestrictedMaster(self.g,wage,self.pool)
+        master = self.masters[wage]
+        saved = node.fits.get(key)
+        if saved is not None and saved[:2] == (len(self.pool.paths),master.working_version):
+            return saved[2]
         started = monotonic()
-        fit = self.masters[wage].fit(node,cuts,min(period,remaining-.01))
+        fit = master.fit(node,cuts,min(period,remaining-.01))
         self.profile['lp'] += monotonic()-started
         if fit is not None:
-            node.fits[key],node.bases[wage] = (len(self.pool.paths),fit),fit.basis
+            node.fits[key] = len(self.pool.paths),master.working_version,fit
+            node.bases[wage] = fit.basis
             self.lp_times.append((node is self.root,fit.seconds,fit.iterations,fit.artificial))
         else:
             status = self.masters[wage].status
             self.lp_failures[status] = self.lp_failures.get(status,0)+1
         return fit
 
-    def pool_prices(self,node,wage,rent,triples,owner):
-        """Best signed mandatory route and optional witness per depot departure."""
-        values = self.pool.wage(wage)
-        blocked = self.pool.blocked(node.no,node.yes)
+    def pool_prices(self,node,master,fit,cuts,owner,slots,limit,*,start=0):
+        """Screen pool routes and collect omitted columns for the current LP."""
+        values = self.pool.wage(master.wage)
+        candidates = range(start,len(values))
+        selected = set(candidates) if start else None
+        blocked = self.pool.blocked(node.no,node.yes,selected)
         owner_routes = self.pool.by_event[owner] if owner is not None else ()
         forbidden = sum(1<<v for v in endpoints(owner)) if owner is not None else 0
-        taxes = [(sum(1<<v for v in t[:3]),t[3]) for t in triples]
-        best,required = NO_ROUTE,()
+        taxes = [0]*len(candidates)
+        dual_taxes = [0.]*len(candidates)
+        for sites,fee,raw_fee in zip(cuts,fit.charges,fit.cut_duals,strict=True):
+            if fee or raw_fee:
+                for i in self.pool.triplet_routes(sites,selected):
+                    taxes[i-start] += fee
+                    dual_taxes[i-start] += raw_fee
+        rent,dual = fit.rents.__getitem__,fit.station_duals.__getitem__
+        tolerance = master.unit*1e-7
+        present = master.pool_to_lp
+        best,required = NO_ROUTE,None
         first = [0]*self.n
-        optional = ()
-        peak = 0
-        for i,(path,mask,value) in enumerate(zip(self.pool.paths,self.pool.masks,values,strict=True)):
+        departures = [None]*self.n
+        tolls = {}
+        missing = []
+        for i in candidates:
             if i in blocked:
                 continue
+            path,mask,value = self.pool.paths[i],self.pool.masks[i],values[i]
+            toll = tolls.get(mask)
+            if toll is None:
+                toll = sum(map(rent,path)),fit.vehicle_dual+sum(map(dual,path))
+                tolls[mask] = toll
+            in_master = i in present
+            if not in_master:
+                gain = value-toll[1]-dual_taxes[i-start]
+                if gain > tolerance:
+                    entry = gain,i
+                    if len(missing) < self.CG_BATCH:
+                        heappush(missing,entry)
+                    elif entry > missing[0]:
+                        heapreplace(missing,entry)
             is_owner = i in owner_routes
-            if not is_owner and (mask & forbidden or (owner is not None and self.K==1)):
+            if not is_owner and (not slots or mask & forbidden):
                 continue
-            net = value-sum(rent[v] for v in path)-sum(f for m,f in taxes if (mask&m).bit_count()>=2)
+            net = value-toll[0]-taxes[i-start]
             if is_owner:
-                if net>best:
-                    best,required = net,path
+                if net>best or (net==best and in_master and required not in present):
+                    best,required = net,i
             else:
-                first[path[0]] = max(first[path[0]],net)
-                if net>peak:
-                    peak,optional = net,path
-        return best,required,first,optional
+                departure = path[0]
+                if net>first[departure] or (net==first[departure]>0 and in_master and departures[departure] not in present):
+                    first[departure],departures[departure] = net,i
+        ordered = sorted(range(self.n),key=lambda v:(first[v],departures[v] in present),reverse=True)
+        starts = [first[v] for v in ordered]
+        known = sum(starts[:slots])
+        skip = limit is not None and (owner is None or required is not None) and known+(best if owner else 0)>=limit
+        ids = {i for _,i in missing}
+        if skip:
+            ids.update(i for i in (required,*(departures[v] for v in ordered[:slots]))
+                       if i is not None and i not in present)
+        optional = departures[ordered[0]] if ordered else None
+        return best,required,first,optional,starts,known,skip,ids
 
-    def call(self,domain,wage,rent,triples,seed,cutoff):
-        budget = min(1.3,self.end-monotonic()-.025)
-        if budget<.035:
-            return None,None
-        start = monotonic()
-        try:
-            result = quote(domain,wage,rent,triples=triples,seconds=budget,width=5,seed=seed,
-                           catalog=42,worker=self.worker,cutoff=cutoff)
-        except NativeRangeError as error:
-            self.pricing_unavailable('child', error)
-            return None,None
-        duration = monotonic()-start
-        self.profile['price'] += duration
-        if result.get('cutoff_hit'):
-            added = self.pool.add([result['path']])
-            self.cutoff_hits += 1
-            self.returned_columns += added
-            self.child_rates.append((duration,False))
-            self.emit('child_price',cutoff=True,sr=len(triples),time=duration,added=added)
-            return None,None
-        self.pool.add((result['path'],*result['columns']))
-        self.child_rates.append((duration,result['exhausted']))
-        if triples:
-            self.sr_quotes.append((duration,result['exhausted'],len(triples)))
-        self.emit('child_price',cutoff=False,sr=len(triples),time=duration,
-                  exhausted=result['exhausted'],table=result['table_complete'],
-                  build=result.get('build_seconds'),search=result.get('search_seconds'))
-        if not result['table_complete']:
+    def call(self,domain,wage,rent,triples,seed,cutoff,deadline):
+        prep_limit = deadline-.045
+        if monotonic() >= prep_limit:
+            return None,None,None
+        effort = TableWork(domain,deadline=prep_limit)
+        if effort.arcs is None:
+            return None,None,None
+        max_width = 5
+        for _ in range(2):
+            budget = min(1.3,deadline-monotonic()-.02)
+            if budget<.035:
+                break
+            layout = None
+            for width in range(max_width,-1,-1):
+                layout = effort.layout(width,deadline=deadline-.04)
+                if layout is None:
+                    return None,None,None
+                if width == 0 or (layout[0] <= PRICE_TABLE_LIMIT and effort.work(layout) <= .55*budget*self.table_rate):
+                    break
+            budget = min(1.3,deadline-monotonic()-.02)
+            if budget < .035:
+                break
+            try:
+                result = quote(domain,wage,rent,triples=triples,seconds=budget,width=width,seed=seed,
+                               catalog=42,worker=self.worker,cutoff=cutoff)
+            except NativeRangeError as error:
+                self.pricing_unavailable('child', error)
+                break
+            duration = result['elapsed_seconds']
+            build = result['build_seconds']
+            rate = effort.work(layout,result.get('built_layers'))/max(build,1e-6)
+            self.profile['price'] += duration
+            if result.get('cutoff_hit'):
+                path = tuple(result['path'])
+                added = self.pool.add([path])
+                self.cutoff_hits += 1
+                self.returned_columns += added
+                self.child_rates.append((duration,False))
+                self.table_rate = .75*self.table_rate+.25*rate
+                self.emit('child_price',cutoff=True,sr=len(triples),time=duration,added=added,
+                          width=width,build=build,table=True)
+                return None,None,self.pool.ids[path]
+            self.child_rates.append((duration,result['exhausted']))
+            if triples:
+                self.sr_quotes.append((duration,result['exhausted'],len(triples)))
+            complete = result['table_complete']
+            self.emit('child_price',cutoff=False,sr=len(triples),time=duration,width=width,
+                      exhausted=result['exhausted'],table=complete,build=build,search=result.get('search_seconds'))
+            if complete:
+                self.table_rate = .75*self.table_rate+.25*rate
+                self.pool.add((result['path'],*result['columns']))
+                cap = result['bound']
+                proof = dict(B=cap,first=[min(v,max(0,cap)) for v in result['first_caps']],
+                             width=width,exact=result['exhausted'])
+                return proof,result['best'],None
             self.partial += 1
-            self.pricing_unavailable('child', 'pricing table construction exceeded the allotted time')
-            return None,None
-        cap = result['bound']
-        proof = dict(B=cap,first=[min(v,max(0,cap)) for v in result['first_caps']],width=5,exact=result['exhausted'])
-        return proof,result['best']
+            if build:
+                self.table_rate = min(self.table_rate,rate)
+            if width == 0:
+                if build:
+                    self.pricing_unavailable('child', 'width 0 pricing table exceeded the allotted time')
+                break
+            max_width = width-1
+        return None,None,None
 
-    def row(self,node,wage,rent,triples):
+    def row(self,node,wage,cuts,fit,deadline,can_reopt,repair_cutoff):
+        master = self.masters[wage]
+        rent = fit.rents
+        triples = tuple((*sites,fee) for sites,fee in zip(cuts,fit.charges,strict=True) if fee)
         owner = node.yes[-1] if node.yes else None
+        slots = self.K-int(owner is not None)
         started = monotonic()
         limit = self.project.cutoff(node,wage,rent,triples)
-        best,required,first,optional = self.pool_prices(node,wage,rent,triples,owner)
-        slots = self.K-int(owner is not None)
-        starts = sorted(first,reverse=True)
-        known = sum(starts[:slots])
+        best,required,first,optional,starts,known,skip,ids = self.pool_prices(
+            node,master,fit,cuts,owner,slots,limit)
         self.profile['pool_screen'] += monotonic()-started
         self.pricing_trials += 1
-        if limit is not None and (not owner or required) and known+(best if owner else 0)>=limit:
-            self.pool_skips += 1
-            return None
+        local_reason = bool(node.ancestors or node.rows) or fit.artificial >= 1e-7
+        deferred = wage in self.deferred_wages and not local_reason
+        if (ids and can_reopt and not deferred and (not skip or repair_cutoff or local_reason)
+                and monotonic()<deadline-.035):
+            return None,ids,None
+        if skip or (ids and deferred):
+            self.pool_skips += int(skip)
+            return None,(),None
+        required_path = self.pool.paths[required] if required is not None else ()
+        optional_path = self.pool.paths[optional] if optional is not None else ()
         calls = []
         if owner is not None:
             domain = FleetDomain(self.g,node.no,node.yes,owner)
-            cap,discovered = self.call(domain,wage,rent,triples,required,None if limit is None else limit-known)
+            cap,discovered,pid = self.call(domain,wage,rent,triples,required_path,
+                                           None if limit is None else limit-known,deadline)
             if cap is None:
-                return None
+                return None,(),pid
             calls.append(cap)
             if discovered is not None:
                 best = max(best,discovered)
@@ -379,12 +476,12 @@ class Search:
                 # after removing the class of the new witness.
                 base = limit-sum(starts[:slots-1])-(best if owner else 0)
                 cutoff = [base+max(0,value-starts[slots-1]) for value in first]
-            cap,_ = self.call(domain,wage,rent,triples,optional,cutoff)
+            cap,_,pid = self.call(domain,wage,rent,triples,optional_path,cutoff,deadline)
             if cap is None:
-                return None
+                return None,(),pid
             calls.append(cap)
         upper = (calls[0]['B'] if owner else 0)+(sum(sorted(calls[-1]['first'][1:],reverse=True)[:slots]) if slots else 0)
-        return dict(wage=vars(wage),rent=rent,triples=triples,residual=upper,calls=calls)
+        return dict(wage=vars(wage),rent=rent,triples=triples,residual=upper,calls=calls),(),None
 
     def active(self,node):
         q,h = node.point
@@ -413,17 +510,69 @@ class Search:
                     ancestors=self.relevant(node))
 
     def bound_child(self,child):
+        start = monotonic()
+        deadline = min(self.end-.06,start+min(3.0,.28*(self.end-start)))
+        if child.projection_version != self.global_version:
+            self.above(child)
+        reopts = 0
+        repair_cutoff = None
         for wage,cuts in self.active(child):
-            if child.upper<=self.best or self.end-monotonic()<.09:
+            if child.upper<=self.best or deadline-monotonic()<.055:
                 break
-            fit = self.lp(child,wage,cuts)
+            fit = self.lp(child,wage,cuts,deadline=deadline)
             if fit is None:
                 continue
-            triples = tuple((*sites,fee) for sites,fee in zip(cuts,fit.charges,strict=True) if fee)
-            self.inherited_children.append((len(cuts),len(triples),child.inherited_from-child.upper))
-            row = self.row(child,wage,fit.rents,triples)
-            if row is not None:
-                self.above(child,row)
+            if repair_cutoff is None:
+                # The first direction also supplies the branching LP. With an
+                # integral fleet, skip prices already ruled out by pool routes.
+                repair_cutoff = fit.artificial >= 1e-7 or any(1e-7<x<1-1e-7 for _,x in fit.support)
+            self.inherited_children.append((len(cuts),sum(fee>0 for fee in fit.charges),child.inherited_from-child.upper))
+            master = self.masters[wage]
+            stalled = False
+            try:
+                while deadline-monotonic()>.035:
+                    master.pinned.update(i for i,_ in fit.support)
+                    can_reopt = reopts < self.CG_REOPTS and not stalled
+                    before = len(self.pool.paths)
+                    row,ids,pid = self.row(child,wage,cuts,fit,deadline,can_reopt,repair_cutoff)
+                    if row is not None:
+                        row_count = len(child.rows)
+                        self.above(child,row)
+                        if len(child.rows) > row_count:
+                            self.deferred_wages.discard(wage)
+                            can_reopt = reopts < self.CG_REOPTS
+                        elif not all(cap['exact'] for cap in row['calls']):
+                            # Revisit this direction with a ready pool or local
+                            # evidence before funding more speculative reopts.
+                            self.deferred_wages.add(wage)
+                            can_reopt = False
+                        if (child.upper > self.best and can_reopt and len(self.pool.paths) > before
+                                and deadline-monotonic() > .055):
+                            started = monotonic()
+                            *_,ids = self.pool_prices(child,master,fit,cuts,None,0,None,start=before)
+                            self.profile['pool_screen'] += monotonic()-started
+                    if pid is not None:
+                        ids = (pid,)
+                    if not ids or not can_reopt or deadline-monotonic() < .035:
+                        break
+                    added = master.include(ids,(child.no,child.yes))
+                    if not added:
+                        break
+                    if pid is None:
+                        self.reintroduced_columns += added
+                    reopts += 1
+                    previous = fit
+                    fit = self.lp(child,wage,cuts,deadline=deadline)
+                    if fit is None:
+                        break
+                    self.cg_rounds += 1
+                    self.cutoff_reopts += int(pid is not None)
+                    # A flat LP may have new rents. Price them once and resume
+                    # column generation only if the projected row is retained.
+                    stalled = (fit.value <= previous.value + master.unit*1e-7
+                               and fit.artificial >= previous.artificial - 1e-7)
+            finally:
+                master.pinned.clear()
 
     def split_variable(self,node):
         wage,cuts = self.active(node)[0]
@@ -495,6 +644,8 @@ class Search:
                     inherited_max_drop=max((d for _,_,d in self.inherited_children),default=0),
                     retained_rows=self.retained_rows,root_time_s=self.root_time,
                     pool_trials=self.pricing_trials,pool_skips=self.pool_skips,cutoff_hits=self.cutoff_hits,
+                    reintroduced_columns=self.reintroduced_columns,cg_rounds=self.cg_rounds,
+                    cutoff_reopts=self.cutoff_reopts,
                     returned_columns=self.returned_columns,reliable_splits=self.branching.reliable,
                     projection_table_hits=self.project.minimum.cache_info().hits,
                     projection_peak_hits=self.project.peak.cache_info().hits,
@@ -525,11 +676,12 @@ class Search:
         """Propagate newly certified global P+C cuts monotonically across the entire tree."""
         work.field.grid.floor(self.best)
         cap, q, h, alive = work.field.grid.peak()
-        if q and h:
+        if q and h and not self.root.rows:
             self.root.point = q, h
         if len(work.field.lines) != len(self.global_rows):
             self.bind_root(work.field)
             self.project.replace_global_rows(self.global_rows)
+            self.global_version += 1
         if cap >= self.root.upper:
             return False, alive
         self.root.upper = cap
@@ -540,8 +692,7 @@ class Search:
             node, parent_cap = stack.pop()
             if not node.complete and node.upper > parent_cap:
                 node.upper = parent_cap
-                if q and h:
-                    node.point = q, h
+                node.projection_version = -1
             if node.split is not None:
                 _, left, right = node.split
                 stack.append((left, node.upper))
@@ -683,7 +834,7 @@ class Search:
         self.root_platform = self.first_root_bound = root.upper
         stats = self.stat(leaves)
         last = stats['L'],stats['U']
-        publish(self.snapshot(leaves),root_ready=True)
+        publish(self.snapshot(leaves),root_handoff=True)
         self.emit('root',**stats)
         if exact_root[1]:
             root.upper,root.complete = exact_root
@@ -699,7 +850,10 @@ class Search:
             if not opened:
                 break
             node = max(opened,key=lambda n:(n.upper,-len(n.no)-len(n.yes)))
-            self.primal.improve(min(self.end,monotonic()+1.8),point=node.point)
+            if node.projection_version != self.global_version:
+                self.above(node)
+            if node.upper>self.best:
+                self.primal.improve(min(self.end,monotonic()+1.8),point=node.point)
             if node.upper>self.best and monotonic()<self.end-.06:
                 event,x,source,children = self.split_variable(node)
                 if event is None:
@@ -772,17 +926,20 @@ def main():
     payload = args.graph.read_bytes()
     g, unit, units, sha, view = upper_view(payload,args.vehicles)
     tree = Search(g, unit, units[0], sha, end, view)
-    tree.raw_k = json.loads(payload).get("vehicles",1) if args.vehicles is None else args.vehicles
+    tree.raw_k = g['raw_vehicles']
     if view:
         tree.emit('inventory_view',step=view.step,original_unit=str(view.unit),coarse_unit=str(unit),
                   original_points=sum(view.original['supply'])*tree.people,coarse_points=tree.stock*tree.people,
                   original_sha256=view.digest,coarse_sha256=sha)
 
-    def publish(packet,root_ready=False):
+    def publish(packet,root_handoff=False):
+        encoded = dump_certificate(packet)
         temp = args.output.with_suffix('.tmp')
-        temp.write_text(json.dumps(packet, separators=(',', ':'))+'\n')
+        temp.write_text(encoded+'\n')
         temp.replace(args.output)
-        print(json.dumps(dict(event='certificate',L=packet['L'],U=packet['U'],root_ready=root_ready,packet=packet),separators=(',',':')),flush=True)
+        event = dict(event='certificate',L=packet['L'],U=packet['U'],
+                     root_ready=packet['root_ready'],root_handoff=root_handoff)
+        print(json.dumps(event,separators=(',',':'))[:-1]+',"packet":'+encoded+'}',flush=True)
 
     try:
         tree.run(publish)

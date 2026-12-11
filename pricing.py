@@ -1,6 +1,8 @@
 """Integer wage and signed pricing on original arcs."""
 
 from dataclasses import dataclass
+from functools import cached_property
+import heapq
 from pathlib import Path
 import json
 import os
@@ -21,17 +23,28 @@ class PriceWorker:
         self.process = None
 
     def quote(self, packet, seconds):
+        deadline = time.monotonic()+seconds
         if self.process is None:
             command = Path(__file__).with_name('price')
-            self.process = subprocess.Popen([str(command),'--serve'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+            self.process = subprocess.Popen([str(command),'--serve'],stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE,bufsize=0)
+            os.set_blocking(self.process.stdin.fileno(),False)
         process = self.process
-        process.stdin.write(packet.encode())
-        process.stdin.flush()
-        deadline = time.monotonic()+seconds+3
+        pending = memoryview(packet.encode())
+        while pending:
+            remaining = deadline-time.monotonic()
+            if remaining <= 0 or not select.select([],[process.stdin],[],remaining)[1]:
+                self.close(terminate=True)
+                return None
+            written = process.stdin.write(pending)
+            if written:
+                pending = pending[written:]
         chunks = []
         while True:
-            if not select.select([process.stdout],[],[],max(0.,deadline-time.monotonic()))[0]:
-                raise RuntimeError('persistent pricing reply timed out')
+            remaining = deadline-time.monotonic()
+            if remaining <= 0 or not select.select([process.stdout],[],[],remaining)[0]:
+                self.close(terminate=True)
+                return None
             chunk = os.read(process.stdout.fileno(),65536)
             if not chunk:
                 raise RuntimeError('persistent pricing worker ended without a reply')
@@ -39,11 +52,14 @@ class PriceWorker:
             if chunk.endswith(b'\n'):
                 return b''.join(chunks)
 
-    def close(self):
-        if self.process is not None:
-            self.process.stdin.close()
-            self.process.stdout.close()
-            self.process.wait(timeout=3)
+    def close(self, *, terminate=False):
+        process, self.process = self.process, None
+        if process is not None:
+            if terminate:
+                process.kill()
+            process.stdin.close()
+            process.stdout.close()
+            process.wait(timeout=3)
 
 
 @dataclass(frozen=True)
@@ -104,13 +120,128 @@ class OriginalArcs:
         a, b = self.required
         return b in path if a == STATION else (a, b) in trip
 
-    def memory(self, width):
+    def compute_incident(self, deadline=None):
+        cached = self.__dict__.get('_incident')
+        if cached is not None:
+            return cached
+        c, t, n = self.cost, self.limit, self.n
+        out_arcs = [[] for _ in range(n)]
+        in_arcs = [[] for _ in range(n)]
+        for u, row in enumerate(c):
+            if deadline is not None and (u & 7) == 0 and time.monotonic() >= deadline:
+                return None
+            for v, cost in enumerate(row):
+                if v != u and cost <= t:
+                    out_arcs[u].append((v, cost))
+                    in_arcs[v].append((u, cost))
+        cached = out_arcs, in_arcs
+        self.__dict__['_incident'] = cached
+        return cached
+
+    def compute_neighbors(self, deadline=None):
+        cached = self.__dict__.get('neighbors')
+        if cached is not None:
+            return cached
+        incident = self.compute_incident(deadline)
+        if incident is None:
+            return None
+        c, n = self.cost, self.n
+        out_arcs, in_arcs = incident
+        result = [[]]
+        for u in range(1, n):
+            if deadline is not None and (u & 7) == 0 and time.monotonic() >= deadline:
+                return None
+            seen = {v for v, _ in out_arcs[u] if v}
+            seen.update(v for v, _ in in_arcs[u] if v)
+            result.append(sorted(seen, key=lambda v: (min(c[u][v], c[v][u]), c[u][v] + c[v][u], v)))
+        self.__dict__['neighbors'] = result
+        return result
+
+    @cached_property
+    def neighbors(self):
         # Round trips chosen on the restricted original graph. Memory is only
         # a bound parameter and cannot exclude a simple path.
-        c, t = self.cost, self.limit
-        return [[], *[sorted((v for v in range(1, self.n) if v != u and min(c[u][v], c[v][u]) <= t),
-                             key=lambda v: (min(c[u][v], c[v][u]), c[u][v] + c[v][u], v))[:width]
-                     for u in range(1, self.n)]]
+        return self.compute_neighbors()
+
+    def memory(self, width, deadline=None):
+        if not width:
+            return [[] for _ in range(self.n)]
+        rows = self.compute_neighbors(deadline)
+        return None if rows is None else [row[:width] for row in rows]
+
+    def compute_return_times(self, deadline=None):
+        cached = self.__dict__.get('return_times')
+        if cached is not None:
+            return cached
+        incident = self.compute_incident(deadline)
+        if incident is None:
+            return None
+        _, in_arcs = incident
+        back = [self.limit + 1] * self.n
+        back[0] = 0
+        heap = [(0, 0)]
+        steps = 0
+        while heap:
+            if deadline is not None and (steps & 63) == 0 and time.monotonic() >= deadline:
+                return None
+            steps += 1
+            dist, u = heapq.heappop(heap)
+            if dist != back[u]:
+                continue
+            for v, cost in in_arcs[u]:
+                cand = dist + cost
+                if cand < back[v]:
+                    back[v] = cand
+                    heapq.heappush(heap, (cand, v))
+        self.__dict__['return_times'] = back
+        return back
+
+    @cached_property
+    def return_times(self):
+        return self.compute_return_times()
+
+
+class TableWork:
+    """Count the native table allocation and per-layer state and move visits."""
+    def __init__(self, domain, deadline=None):
+        self.layers = domain.limit+1
+        self.phases = 1 if domain.required is None else 2
+        self.domain = domain
+        self.arcs = None
+        incident = domain.compute_incident(deadline)
+        if incident is not None:
+            out_arcs, _ = incident
+            arcs = []
+            for u, row in enumerate(out_arcs):
+                if deadline is not None and (u & 7) == 0 and time.monotonic() >= deadline:
+                    return
+                arcs.append({v for v, _ in row if v})
+            self.arcs = arcs
+
+    def layout(self, width, deadline=None):
+        if self.arcs is None:
+            return None
+        back = self.domain.compute_return_times(deadline)
+        if back is None:
+            return None
+        memories = self.domain.memory(width, deadline)
+        if memories is None:
+            return None
+        states, visits = 0, []
+        for u, memory in enumerate(memories[1:], 1):
+            if deadline is not None and (u & 63) == 0 and time.monotonic() >= deadline:
+                return None
+            masks = 1 << len(memory)
+            states += masks
+            # A remembered neighbor is excluded by exactly half the masks.
+            moves = masks*len(self.arcs[u]) - (masks//2)*len(self.arcs[u].intersection(memory))
+            visits.append((back[u], self.phases*(masks+moves)))
+        return self.layers*states*self.phases, visits
+
+    def work(self, layout, layers=None):
+        cells, visits = layout
+        done = self.layers if layers is None else layers
+        return cells + sum(max(0,done-home)*visits_per_layer for home,visits_per_layer in visits)
 
 
 def score(graph, wage, rents, path, triples=()):
@@ -125,6 +256,7 @@ def score(graph, wage, rents, path, triples=()):
 def quote(domain, wage, rents, *, seconds, width, seed=(), triples=(), catalog=64,
           worker=None, cutoff=None):
     start = time.monotonic()
+    deadline = start + seconds
     n = domain.n
     if type(width) is not int or not 0 <= width <= 8 or not 0 <= seconds <= 86400:
         raise ValueError('invalid child pricing search budget')
@@ -152,17 +284,41 @@ def quote(domain, wage, rents, *, seconds, width, seed=(), triples=(), catalog=6
     limits = [2**60 if k is None else max(-2**60,min(k,2**60)) for k in cutoffs]
     if len(limits)!=n:
         raise ValueError('one cutoff per depot departure is required')
-    header = (f'{n} {domain.limit} {capacity} {required_from} {required_to} {int(seconds * 1000)} '
-              f'{catalog} {seed_best} {len(triples)}')
+
+    def incomplete():
+        return dict(table_complete=False, built_layers=0, build_seconds=0., exhausted=False,
+                    best=seed_best if seed_best != NO_ROUTE else None,
+                    path=list(seed if seed_best == seed_score else ()), columns=[],
+                    elapsed_seconds=time.monotonic()-start)
+
     vertices = [' '.join(map(str, [s, h, len(m), *m])) for s, h, m in zip(supply, demand, memory)]
-    arcs = [' '.join(f'{t} {vertex[j]}' for j, t in enumerate(row)) for row in domain.cost]
     taxes = [' '.join(map(str, t)) for t in triples]
-    packet = '\n'.join((header, ' '.join(map(str,limits)), *taxes, *vertices, *arcs)) + '\n'
+    lines = [' '.join(map(str,limits)), *taxes, *vertices]
+    scores = list(map(str,vertex))
+    for row in domain.cost:
+        if time.monotonic() >= deadline:
+            return incomplete()
+        lines.append(' '.join(f'{t} {score}' for t, score in zip(row,scores,strict=True)))
+    body = '\n'.join(lines)
+    seconds = deadline - time.monotonic()
+    # Leave time to deliver the native result before the pipe deadline.
+    milliseconds = int((seconds-.005) * 1000)
+    if milliseconds <= 0:
+        return incomplete()
+    header = (f'{n} {domain.limit} {capacity} {required_from} {required_to} {milliseconds} '
+              f'{catalog} {seed_best} {len(triples)}')
+    packet = f'{header}\n{body}\n'
     if worker is not None:
         raw = worker.quote(packet,seconds)
+        if raw is None:
+            return incomplete()
     else:
         command = Path(__file__).with_name('price')
-        raw = subprocess.run([str(command)],check=True,capture_output=True,text=True,input=packet,timeout=seconds+3).stdout
+        try:
+            raw = subprocess.run([str(command)],check=True,capture_output=True,text=True,input=packet,
+                                 timeout=seconds).stdout
+        except subprocess.TimeoutExpired:
+            return incomplete()
     answer = json.loads(raw)
     answer['elapsed_seconds'] = time.monotonic() - start
     if answer.get('cutoff_hit'):

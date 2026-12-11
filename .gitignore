@@ -10,7 +10,9 @@ __pycache__/
 /primitives_verification.json
 /release_verification.json
 /bench/cold/
+/bench/cold_*/
 /bench/cold.lock
+/bench/baseline_*.json
 /bench/clean_build/
 /bench/smoke/
 /bench/cold_preflight/

@@ -74,17 +74,17 @@ def _lib():
     return _LIBRARY
 
 
-def _distance(cost, bound, *, reverse=False, origin=0, blocked=()):
+def _distance(cost, bound, *, reverse=False):
     distances = [bound + 1] * len(cost)
     predecessor = [-1] * len(cost)
-    distances[origin] = 0
-    todo = [(0, origin)]
+    distances[0] = 0
+    todo = [(0, 0)]
     while todo:
         elapsed, at = heappop(todo)
         if elapsed != distances[at]:
             continue
         for node in range(len(cost)):
-            if node in blocked or node == 0 or node == at:
+            if node == 0 or node == at:
                 continue
             nxt = elapsed + (cost[node][at] if reverse else cost[at][node])
             if nxt < distances[node]:
@@ -98,12 +98,12 @@ def _fee(mask, masks):
     return sum(charge for triple, charge in masks if (mask & triple).bit_count() >= 2)
 
 
-def _ceiling(supply, people, row, rent, directions=_DIRECTIONS):
+def _ceiling(supply, people, row, rent):
     tn, td, aa, bb, cc = row
     return min(sum(
         max(0, aa*s + bb*h + (cc*(d*td*s+(256-d)*tn*h)+255)//256 - p)
         for s, h, p in zip(supply[1:], people[1:], rent[1:])
-    ) for d in directions)
+    ) for d in _DIRECTIONS)
 
 
 def _triple_cuts(paths, terms, installed, count):
@@ -244,7 +244,7 @@ class Contact:
         return (self.native_clock and not any(abs(v) >= 2**31 for v in coefficients)
                 and 512 * magnitude < 2**60 and (self.limit + self.n + 1)*magnitude < 2**60)
 
-    def _native(self, row, rent, triples, *, seconds=None, cut=0, variant=0, keep=240):
+    def _native(self, row, rent, triples, *, keep, seconds=None, cut=0, variant=0):
         global _ACTIVE_MARKER
         arrays = (ct.c_int * (129*max(1, keep)))()
         info = (ct.c_int64 * 4)()

@@ -76,7 +76,7 @@ class Projection:
         slack = 0
         if wage.c:
             multiplier = max(wage.numerator*h,wage.denominator*q)
-            slack = -(-(node.upper*wage.numerator*wage.denominator*wage.c)//multiplier)
+            slack = (-(-(node.upper*wage.numerator*wage.denominator)//multiplier))*wage.c
         return int(left[q])+int(right[h])+slack-cut_charge(triples,banned)
 
     def __call__(self, price_rows, denied, committed, parent, threshold):
@@ -101,7 +101,8 @@ class Projection:
             row_wide = ceiling_wide or limit >= 2**60 or wage.c*wage.numerator*wage.denominator >= 2**60
             (wide_prepared if row_wide else narrow_prepared).append((wage,left,right,left_inf,extent,B))
         for num,den,a,b,weight,cap in rooted:
-            row_wide = ceiling_wide or (abs(cap)+abs(a)*S+abs(b)*H)*max(1,num*H,den*S) >= 2**60
+            row_wide = (ceiling_wide or (abs(cap)+abs(a)*S+abs(b)*H)*max(1,num*H,den*S) >= 2**60
+                        or num*den >= 2**60 or weight*num*den >= 2**60)
             (wide_rooted if row_wide else narrow_rooted).append((num,den,a,b,weight,cap))
         all_prepared = narrow_prepared + wide_prepared
         all_rooted = narrow_rooted + wide_rooted
@@ -134,7 +135,7 @@ class Projection:
                     num, den = wage.numerator, wage.denominator
                     clipped = B-int(left[q])-right[lo:hi+1].astype(dtype, copy=False)
                     multiplier = np.maximum(people*num, q*den)
-                    np.minimum(value, multiplier*clipped//(num*den*wage.c), out=value)
+                    np.minimum(value, multiplier*(clipped//wage.c)//(num*den), out=value)
             for num,den,a,b,weight,cap in narrow_rooted:
                 if weight:
                     slack = cap-a*q-b*people
@@ -152,7 +153,7 @@ class Projection:
                         r_slice = right[lo:hi+1][active].astype(object)
                         clipped = B-int(left[q])-r_slice
                         multiplier = np.maximum(p_obj*num, q*den)
-                        np.minimum(v_obj, multiplier*clipped//(num*den*wage.c), out=v_obj)
+                        np.minimum(v_obj, multiplier*(clipped//wage.c)//(num*den), out=v_obj)
                 for num,den,a,b,weight,cap in wide_rooted:
                     if weight:
                         slack = cap-a*q-b*p_obj

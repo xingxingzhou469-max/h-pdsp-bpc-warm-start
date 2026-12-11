@@ -8,6 +8,7 @@ from .pricing import Relaxation
 
 
 def triple_charges(graph, entries):
+    require(isinstance(entries, (list, tuple)), "invalid three-site charges")
     taxes = []
     for row in entries:
         require(isinstance(row, (list, tuple)) and len(row) == 4, "invalid three-site charge")
@@ -27,10 +28,6 @@ def charge_masks(graph, triples):
 
 class FlowReplay:
     def __init__(self, network, row, rent, oracle, native=None, triples=()):
-        kind = oracle["kind"]
-        require(kind == "original-arc-contact-v1", "unsupported clipped-flow oracle")
-        require(tuple(oracle.get("row", row)) == row and tuple(oracle.get("pi", rent)) == rent,
-                "clipped-flow oracle row or rents do not match proof")
         self.network = network
         self.row = row
         self.rent = rent
@@ -38,25 +35,29 @@ class FlowReplay:
         self.num, self.den, self.a, self.b, self.w = row
         graph = network.graph
         self.triples = triples
-        self.total_fee = sum(fee for _, _, _, fee in triples)
         self.charge_masks = charge_masks(graph, triples)
         self.station_sum = oracle["bound_kind"] == "station-sum"
         require(oracle["bound_kind"] in ("time-dp", "station-sum"), "unsupported contact clock bound")
         self.base = tuple(self.a * s + self.b * h - p
                           for s, h, p in zip(graph.supply, graph.population, rent))
         scale = 256
+        require(isinstance(oracle["directions"], (list, tuple)), "invalid clipped-flow directions")
         directions = [_direction(x, scale) for x in oracle["directions"]]
         require(directions and len(set(directions)) == len(directions), "invalid clipped-flow directions")
         divisor = gcd(scale, *directions)
         self.scale = scale // divisor
         directions = [j // divisor for j in directions]
         neighborhoods = oracle.get("neighborhoods", [None] * len(directions))
-        require(len(neighborhoods) == len(directions), "clipped-flow directions and neighborhoods differ")
+        require(isinstance(neighborhoods, (list, tuple)) and len(neighborhoods) == len(directions),
+                "clipped-flow directions and neighborhoods differ")
         self.directions = []
         self.bounds = None
         for j, declared in zip(directions, neighborhoods):
             score = tuple(self.scale * base + self.w * (j * self.den * s + (self.scale - j) * self.num * h)
                           for base, s, h in zip(self.base, graph.supply, graph.population))
+            require(declared is None or (isinstance(declared, (list, tuple)) and
+                    all(isinstance(row, (list, tuple)) for row in declared)),
+                    "invalid clipped-flow neighborhood rows")
             memory = None
             if declared is None or declared:
                 masks = [0] * graph.n
@@ -126,7 +127,29 @@ class FlowReplay:
         bounds = self._python_bounds()
         path = []
 
-        def visit(v, previous, remaining, used, base, stock, served, available):
+        def children(v, remaining, used, base, stock, served, available):
+            for need, duration, dest, bit in network.edges[v]:
+                if need > remaining:
+                    break
+                if not (used & bit):
+                    new_stock, quantity = self.advance(dest, stock)
+                    yield (dest, v, remaining - duration, used | bit,
+                           base + self.base[dest] - self.extra_fee(dest, used), new_stock, served + quantity,
+                           tuple(room - bound[1][dest] for room, bound in zip(available, bounds)))
+
+        pending = [(
+            (start, 0, graph.limit - network.depart[start], 1 << start, self.base[start],
+             *self.advance(start, 0), tuple(bound[3] - bound[1][start] for bound in bounds))
+            for start in network.roots
+        )]
+        while pending:
+            state = next(pending[-1], None)
+            if state is None:
+                pending.pop()
+                if path:
+                    path.pop()
+                continue
+            v, previous, remaining, used, base, stock, served, available = state
             self.states += 1
             net = base + self.w * served
             prefix = self.scale * net
@@ -134,28 +157,15 @@ class FlowReplay:
                 if relax is not None:
                     value = relax.suffix(remaining, v, used & relax.masks[v], previous)
                     if value is None:
-                        return
+                        break
                     tail = min(tail, value)
                 if prefix + load_price * stock + tail < self.scale * threshold:
-                    return
-            path.append(v)
-            if net >= threshold and network.can_end(v, remaining):
-                yield tuple(path)
-            for need, duration, dest, bit in network.edges[v]:
-                if need > remaining:
                     break
-                if not (used & bit):
-                    new_stock, quantity = self.advance(dest, stock)
-                    yield from visit(dest, v, remaining - duration, used | bit,
-                                     base + self.base[dest] - self.extra_fee(dest, used), new_stock, served + quantity,
-                                     tuple(room - bound[1][dest] for room, bound in zip(available, bounds)))
-            path.pop()
-
-        for start in network.roots:
-            stock, served = self.advance(start, 0)
-            yield from visit(start, 0, graph.limit - network.depart[start], 1 << start,
-                             self.base[start], stock, served,
-                             tuple(bound[3] - bound[1][start] for bound in bounds))
+            else:
+                path.append(v)
+                if net >= threshold and network.can_end(v, remaining):
+                    yield tuple(path)
+                pending.append(children(v, remaining, used, base, stock, served, available))
 
 
 def _direction(value, scale):
@@ -166,30 +176,40 @@ def _direction(value, scale):
 
 def reprice_flow(network, proof, cache=None):
     graph = network.graph
+    require(isinstance(proof["row"], (list, tuple)), "invalid clipped-flow row")
     raw = tuple(proof["row"])
     require(len(raw) == 5 and all(type(x) is int for x in raw), "invalid clipped-flow row")
     num, den, _, _, w = raw
     require(num > 0 and den > 0 and w > 0, "invalid clipped-flow threshold or coefficient")
+    require(isinstance(proof["pi"], (list, tuple)), "invalid shape rents")
     rent = tuple(integer(x, "shape station rent") for x in proof["pi"])
     require(len(rent) == graph.n and rent[0] == 0, "invalid shape rents or depot rent")
     bound = proof["B"]
     require(type(bound) is int, "invalid shape price maximum")
     oracle = proof["oracle"]
     triple = triple_charges(graph, proof.get("triples", ()))
-    require(oracle["kind"] == "original-arc-contact-v1"
-            and tuple(oracle.get("row", raw)) == raw and tuple(oracle.get("pi", rent)) == rent,
-            "clipped-flow oracle row or rents do not match proof")
-    key = ("shape-price", network, raw, rent, triple, bound)
-    checked = cache is not None and key in cache
+    require(isinstance(oracle, dict) and oracle["kind"] == "original-arc-contact-v1",
+            "unsupported clipped-flow oracle")
+    for name, expected in (("row", raw), ("pi", rent)):
+        if name in oracle:
+            require(isinstance(oracle[name], (list, tuple)), f"invalid clipped-flow oracle {name}")
+            declared = tuple(oracle[name])
+            require(all(type(x) is int for x in declared) and declared == expected,
+                    f"clipped-flow oracle {name} differs from proof")
+    if "search_nodes" in oracle:
+        integer(oracle["search_nodes"], "clipped-flow search nodes")
+    if "complete" in oracle:
+        require(type(oracle["complete"]) is bool, "invalid clipped-flow completion flag")
+    total = sum(rent) + sum(fee for _, _, _, fee in triple) + graph.vehicles * max(0, bound)
+    if "total" in proof:
+        require(type(proof["total"]) is int and proof["total"] == total, "shape total differs from original units")
     native = cache.get("native_flow") if cache is not None else None
-    if not checked:
-        replay = FlowReplay(network, raw, rent, oracle, native, triple)
+    replay = FlowReplay(network, raw, rent, oracle, native, triple)
+    key = ("shape-price", network, raw, rent, triple, bound)
+    if cache is None or key not in cache:
         if not replay.station_sum or replay.static_bound() > bound:
             violation = next(replay.cover(bound + 1), None)
             require(violation is None, f"shape route-price violation at {violation}")
         if cache is not None:
             cache[key] = True
-    total = sum(rent) + sum(fee for _, _, _, fee in triple) + graph.vehicles * max(0, bound)
-    if "total" in proof:
-        require(proof["total"] == total, "shape total differs from original units")
     return raw, rent, bound, total

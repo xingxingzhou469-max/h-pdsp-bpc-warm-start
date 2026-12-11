@@ -100,9 +100,10 @@ class Search {
         return table[(std::size_t(time) * states + state) * phases + int(pending)];
     }
 
-    bool build_table() {
+    bool build_table(int& built_layers) {
         moves.resize(states);
         for (int u = 1; u < n; ++u) {
+            if (Clock::now() >= deadline) return false;
             for (int mask = 0; mask < (1 << neighborhoods[u].size()); ++mask) {
                 auto& row = moves[starts[u] + mask];
                 for (int j = 0; j < int(graph[u].size()); ++j) {
@@ -113,7 +114,7 @@ class Search {
             }
         }
         const std::size_t cells = (std::size_t(horizon) + 1) * states * phases;
-        if (cells > 24'000'000) return false;
+        if (cells > 24'000'000 || Clock::now() >= deadline) return false;
         table.resize(cells);
         for (int time = 0; time <= horizon; ++time) {
             if (Clock::now() >= deadline) return false;
@@ -144,6 +145,7 @@ class Search {
                     }
                 }
             }
+            ++built_layers;
         }
         return true;
     }
@@ -249,6 +251,7 @@ public:
         int milliseconds;
         if (!(std::cin >> n >> horizon >> capacity >> required_from >> required_to >> milliseconds
                        >> catalog_size >> seed_best)) return false;
+        deadline = Clock::now() + std::chrono::milliseconds(milliseconds);
         int count;
         std::cin >> count;
         cutoffs.resize(n);
@@ -317,14 +320,16 @@ public:
         seen.assign(n, false);
         candidates.resize(n);
         for (auto& row : candidates) row.reserve(n);
-        deadline = Clock::now() + std::chrono::milliseconds(milliseconds);
         return bool(std::cin);
     }
 
     void run() {
         const auto started = Clock::now();
-        if (!build_table()) {
-            std::cout << "{\"table_complete\":false}\n";
+        auto seconds = [](auto span) { return std::chrono::duration<double>(span).count(); };
+        int built_layers = 0;
+        if (!build_table(built_layers)) {
+            std::cout << "{\"table_complete\":false,\"built_layers\":" << built_layers
+                      << ",\"build_seconds\":" << seconds(Clock::now() - started) << "}\n";
             return;
         }
         const auto built = Clock::now();
@@ -355,12 +360,12 @@ public:
             }
         }
         if (!cutoff_path.empty()) {
-            std::cout << "{\"cutoff_hit\":true,\"best\":" << witness_score << ",\"path\":";
+            std::cout << "{\"cutoff_hit\":true,\"best\":" << witness_score
+                      << ",\"build_seconds\":" << seconds(built - started) << ",\"path\":";
             print_path(cutoff_path);
             std::cout << "}\n";
             return;
         }
-        auto seconds = [](auto span) { return std::chrono::duration<double>(span).count(); };
         std::cout << "{\"table_complete\":true,\"exhausted\":" << (frontier <= best ? "true" : "false")
                   << ",\"root_bound\":" << root_cap << ",\"bound\":" << std::max(frontier, best)
                   << ",\"best\":" << best << ",\"states\":" << table.size() << ",\"nodes\":" << nodes

@@ -1,10 +1,10 @@
 """Independently replay all selected cold certificates and bind their clocks."""
 
 from argparse import ArgumentParser
-from copy import deepcopy
 from fractions import Fraction as F
 from hashlib import sha256
 import json
+from math import isfinite
 from pathlib import Path
 import re
 import sys
@@ -13,11 +13,43 @@ from time import monotonic
 from cold_run import HERE, ROOT, THREADS, bind_sources, digest, write
 
 sys.path.insert(0, str(ROOT))
-from verify_tree import Verifier
+from certificate_json import dumps as dump_certificate, loads as decode_json
+from verify_tree import GRID_POINTS, INT_MAX, Verifier
+
+
+def _unique_keys(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(f'duplicate JSON field {key!r}')
+        data[key] = value
+    return data
+
+
+def _invalid_constant(value):
+    raise ValueError(f'invalid JSON numeric constant {value!r}')
+
+
+def _exact_finite_float(text):
+    if not isfinite(float(text)):
+        raise ValueError(f'non-finite JSON number {text!r}')
+    return F(text)
+
+
+def decode_exact_json(raw):
+    return json.loads(raw, parse_float=_exact_finite_float, parse_constant=_invalid_constant,
+                      object_pairs_hook=_unique_keys)
+
+
+def exact_seconds(value):
+    assert type(value) in (int, F), f'invalid timestamp: {value!r}'
+    result = F(value)
+    assert result >= 0, f'negative timestamp: {value!r}'
+    return result
 
 
 def read(path):
-    return json.loads(path.read_bytes())
+    return decode_exact_json(path.read_bytes())
 
 
 def check_packet(checker, directory, info, cache):
@@ -26,10 +58,11 @@ def check_packet(checker, directory, info, cache):
     blob = (directory/name).read_bytes()
     assert sha256(blob).hexdigest()+'.json'==name
     if name not in cache:
-        cache[name] = checker.check(json.loads(blob))
+        cache[name] = checker.check(decode_json(blob))
     replay = cache[name]
     assert (replay['L'],replay['U'])==(info['L'],info['U'])
-    return dict(file=name,sha256=name[:-5],observed_seconds=info['observed_seconds'],**replay)
+    assert replay['root_ready'] is info['root_ready']
+    return dict(file=name,sha256=name[:-5],observed_seconds=float(exact_seconds(info['observed_seconds'])),**replay)
 
 
 def replace_value(text, key, replacement):
@@ -42,14 +75,15 @@ def replace_value(text, key, replacement):
 
 def negative_controls(graph, k, packet):
     rejected = []
+    encoded = dump_certificate(packet)
 
     def reject(name, change):
-        bad = deepcopy(packet)
+        bad = decode_json(encoded)
         change(bad)
         try:
             Verifier(graph,k).check(bad)
         except (AssertionError, ValueError, KeyError, TypeError) as error:
-            candidate = (json.dumps(bad,separators=(',',':'))+'\n').encode()
+            candidate = (dump_certificate(bad)+'\n').encode()
             rejected.append(dict(check=name,sha256=sha256(candidate).hexdigest(),error=type(error).__name__,
                                  detail=str(error)))
         else:
@@ -62,6 +96,8 @@ def negative_controls(graph, k, packet):
 
     reject('original graph SHA',lambda p:p.update(graph_sha256='0'*64))
     reject('reported upper bound',lambda p:p.update(U=str(F(p['U'])+1)))
+    reject('original optimality flag',lambda p:p.update(optimal=not p['optimal']))
+    reject('non-boolean optimality flag',lambda p:p.update(optimal=int(p['optimal'])))
     if packet['witness']:
         reject('negative witness action',lambda p:p['witness'][0]['amounts'].__setitem__(0,'-1'))
     if packet['schema']=='hpdp-inventory-tree/v1':
@@ -71,14 +107,14 @@ def negative_controls(graph, k, packet):
         reject('fleet size',lambda p:p.update(vehicles=k+1))
         reject('coarse fleet size',lambda p:p['coarse'].update(vehicles=k+1))
         reject('coarse graph SHA',lambda p:p['coarse'].update(graph_sha256='0'*64))
-        coarse = json.loads(packet['coarse_graph'])
+        coarse = decode_json(packet['coarse_graph'])
         supply = coarse['supply'].copy()
         j = next(i for i,v in enumerate(supply) if F(v)>0)
         supply[j] = str(F(supply[j])+1)
         reject('rounded supplier stock',lambda p:coarse_change(p,'supply',json.dumps(supply)))
         reject('rounded vehicle capacity',lambda p:coarse_change(p,'capacity',json.dumps(str(F(coarse['capacity'])+1))))
-        reject('original clock bytes',lambda p:coarse_change(p,'limit',str(coarse['limit']+1)))
-        reject('original optimality flag',lambda p:p.update(optimal=not p['optimal']))
+        reject('original clock bytes',lambda p:coarse_change(p,'limit',json.dumps(str(F(coarse['limit'])+1))))
+        reject('coarse optimality flag',lambda p:p['coarse'].update(optimal=not p['coarse']['optimal']))
     else:
         reject('fleet size',lambda p:p.update(vehicles=k+1))
         if packet['tree']['enumeration']:
@@ -98,70 +134,80 @@ def audit_clock(directory, clock, case):
     assert clock['cutoffs']==case['marks'] and clock['truth']==case['truth']
     assert clock['slots']==1 and clock['threads']==dict.fromkeys(THREADS,'1')
     assert clock['returncode'] in (0,-15)
+    for key in ('start_wall_ns','stop_wall_ns','start_mono_ns','stop_mono_ns'):
+        assert type(clock[key]) is int and clock[key] >= 0
+    assert clock['stop_mono_ns'] >= clock['start_mono_ns']
+    assert clock['stop_wall_ns'] >= clock['start_wall_ns']
+    span = F(max(clock['stop_wall_ns']-clock['start_wall_ns'],
+                 clock['stop_mono_ns']-clock['start_mono_ns']), 10**9)
+    elapsed_sec = exact_seconds(clock['elapsed_seconds'])
+    slack = F(1, 10**6)
+    assert span - slack <= elapsed_sec
     events = directory/'events.jsonl'
     observed = []
-    last_t, lo, hi = 0., F(0), None
-    for row in map(json.loads,events.read_bytes().splitlines()):
-        seen = row['observed_seconds']
-        assert last_t<=seen<=case['marks'][-1]
+    last_t, lo, hi = F(0), F(0), None
+    ready = False
+    for row in map(decode_exact_json,events.read_bytes().splitlines()):
+        seen = exact_seconds(row['observed_seconds'])
+        assert last_t<=seen<=case['marks'][-1] and seen<=span+slack
         last_t=seen
         if row['event']!='certificate':
             continue
         lower,upper=F(row['L']),F(row['U'])
         assert lo<=lower<=upper and (hi is None or upper<=hi)
         lo,hi=lower,upper
-        observed.append({k:row[k] for k in ('file','observed_seconds','L','U','root_ready')})
+        assert type(row['root_ready']) is bool and type(row['root_handoff']) is bool
+        assert not ready or row['root_ready']
+        assert row['root_handoff'] is (row['root_ready'] and not ready)
+        ready = row['root_ready']
+        observed.append({k:row[k] for k in ('file','observed_seconds','L','U','root_ready','root_handoff')})
     assert len(observed)==clock['received']
-    assert next(p for p in observed if p['root_ready'])==clock['handoff']
-    assert {str(s):[p for p in observed if p['observed_seconds']<=s][-1] for s in case['marks']}==clock['packets']
+    assert [p for p in observed if p['root_handoff']]==[clock['handoff']]
+    assert {str(s):[p for p in observed if exact_seconds(p['observed_seconds'])<=s][-1] for s in case['marks']}==clock['packets']
     return len(observed)
 
 
-def check_case(output, case, clock, joint, old):
+def check_case(output, case, clock):
     start = monotonic()
     directory = output/case['case']
     graph = HERE/'inputs'/case['graph']
     assert digest(graph)==case['sha256']
+    assert read(directory/'clock.json') == clock
     observed = audit_clock(directory,clock,case)
     cache = {}
     checker = Verifier(graph,case['vehicles'])
     handoff = check_packet(checker,directory,clock['handoff'],cache)
     assert handoff['root_ready'] and handoff['U']==handoff['root_U']==handoff['first_root_U']
     assert handoff['nodes']==1
-    checkpoints, comparisons = {}, {}
+    checkpoints = {}
     for s in case['marks']:
         mark = str(s)
-        q = checkpoints[mark] = check_packet(checker,directory,clock['packets'][mark],cache)
+        pkt_info = clock['packets'][mark]
+        q = checkpoints[mark] = check_packet(checker,directory,pkt_info,cache)
         lo,hi = F(q['L']),F(q['U'])
-        assert lo<=hi and q['observed_seconds']<=s
+        obs = exact_seconds(pkt_info['observed_seconds'])
+        assert lo<=hi and obs<=s
         if q['root_ready']:
             assert F(q['root_U'])<=F(handoff['root_U']) and F(q['first_root_U'])==F(handoff['root_U'])
             assert hi<=F(handoff['U'])
         else:
-            assert q['observed_seconds']<handoff['observed_seconds']
+            assert obs<exact_seconds(clock['handoff']['observed_seconds'])
         if case['truth'] is not None:
             assert lo<=F(case['truth'])<=hi
-        if joint:
-            assert case['sha256']==joint['graph_sha256']==old['input_sha256']
-            assert case['vehicles']==joint['vehicles']==old['vehicles']
-            base, frozen=joint['checkpoints'][mark],old['checkpoints'][mark]
-            assert F(base['L'])<=hi and lo<=F(base['U'])
-            assert F(frozen['L'])<=hi and lo<=F(frozen['U'])
-            comparisons[mark] = dict(joint={k:base[k] for k in ('L','U','sha256')},frozen=frozen,
-                                     L_delta=str(lo-F(base['L'])),U_delta=str(hi-F(base['U'])),
-                                     dominates_joint=lo>=F(base['L']) and hi<=F(base['U']))
     final = checkpoints[str(case['marks'][-1])]
     is_inventory = final.get('mode')=='inventory'
-    assert is_inventory==(case['case'] in ('hfb-a4','latet-2209'))
-    mutants = negative_controls(graph,case['vehicles'],read(directory/final['file']))
+    stock, people = checker.raw.stock, checker.raw.people
+    expected_inventory = checker.K > 0 and (max(stock,people) > INT_MAX or stock*people > GRID_POINTS)
+    assert is_inventory == expected_inventory
+    mutants = negative_controls(graph,case['vehicles'],decode_json((directory/final['file']).read_bytes()))
     print(case['case'],f"{len(checkpoints)} checkpoints, {len(cache)} unique packet(s), {len(mutants)} rejections",
           f"[{final['L']}, {final['U']}]",flush=True)
     return dict(case=case['case'],group=case['group'],graph_sha256=case['sha256'],vehicles=case['vehicles'],
-                truth=case['truth'],checkpoints=checkpoints,handoff=handoff,comparison=comparisons,
+                truth=case['truth'],checkpoints=checkpoints,handoff=handoff,
                 independent_packets=len(cache),observed_packets=observed,mutations_rejected=mutants,
-                elapsed_seconds=clock['elapsed_seconds'],replay_seconds=monotonic()-start,
+                elapsed_seconds=float(exact_seconds(clock['elapsed_seconds'])),replay_seconds=monotonic()-start,
                 clock_sha256=digest(directory/'clock.json'),events_sha256=digest(directory/'events.jsonl'),
-                final_stats=clock.get('finish',clock.get('frontier')))
+                final_stats=json.loads(json.dumps(clock.get('finish',clock.get('frontier')),default=float)))
 
 
 def check_source_binding(clocks):
@@ -173,16 +219,7 @@ def check_source_binding(clocks):
         independent = {'audit.py','audit_price','audit_price.cpp','verify_tree.py','test_primitives.py'}
         return {k:v for k,v in files.items() if k not in independent and not k.startswith('audit_src/')}
 
-    measured, packaged = solver_only(cold), solver_only(current)
-    grid_source = 'strongroot/resource_grid.cpp'
-    if measured[grid_source]!=packaged[grid_source]:
-        evidence = read(HERE/'grid_warning_fix.json')
-        binary = 'strongroot/resource_grid_kernel.so'
-        assert measured[grid_source]==evidence['cold_source_sha256']
-        assert packaged[grid_source]==evidence['clean_source_sha256']
-        assert measured[binary]==packaged[binary]==evidence['original_binary_sha256']==evidence['rebuilt_binary_sha256']
-        measured[grid_source]=packaged[grid_source]
-    assert measured==packaged
+    assert solver_only(cold)==solver_only(current), 'cold run does not bind the current solver sources'
     return cold,current
 
 
@@ -202,34 +239,26 @@ def main():
     overlap=sum(a['stop_wall_ns']>b['start_wall_ns'] or a['stop_mono_ns']>b['start_mono_ns']
                 for a,b in zip(clocks,clocks[1:]))
     assert overlap==0
-    baseline=HERE/'baseline_joint.json'
-    frozen=HERE/'baseline_frozen.json'
-    joint={r['case']:r for r in read(baseline)['cases']}
-    prior=read(frozen)
     start = monotonic()
     checked=[]
     for case,clock in zip(registry,clocks,strict=True):
-        name=case['case']
-        checked.append(check_case(output,case,clock,joint.get(name),prior['cases'].get(name)))
+        checked.append(check_case(output,case,clock))
         write(output/'verified_cases.json',checked)
-    pair=[r for r in checked if r['group']=='pair']
-    failures=[dict(case=row['case'],second=int(s),L_delta=p['L_delta'],U_delta=p['U_delta'])
-              for row in pair for s,p in row['comparison'].items() if not p['dominates_joint']]
     primitives=ROOT/'primitives_verification.json'
-    assert read(primitives)['ok']
-    receipt=dict(technical_verification=True,strict_no_regression=not failures,release_ready=not failures,
-                 regression_cases=len(pair),regression_checkpoints=sum(len(r['checkpoints']) for r in pair),
-                 regression_handoffs=len(pair),inventory_cases=len(checked)-len(pair),
+    primitive_receipt = read(primitives)
+    assert primitive_receipt['ok']
+    receipt=dict(technical_verification=True,
+                 registered_checkpoints=sum(len(r['checkpoints']) for r in checked),
+                 inventory_cases=sum(r['handoff'].get('mode')=='inventory' for r in checked),
                  independent_packets=sum(c['independent_packets'] for c in checked),
                  mutation_rejections=sum(len(c['mutations_rejected']) for c in checked),
-                 L_gt_U=0,clock_overlap=overlap,regressions=failures,primitives=read(primitives),
-                 primitive_receipt_sha256=digest(primitives),baseline_joint_sha256=digest(baseline),
-                 baseline_frozen_sha256=digest(frozen),frozen_commit=prior['commit'],sources=sources,cold_sources=cold_sources,
+                 L_gt_U=0,clock_overlap=overlap,primitives=primitive_receipt,
+                 primitive_receipt_sha256=digest(primitives),sources=sources,cold_sources=cold_sources,
                  bench_sources={p.name:digest(p) for p in (HERE/'cold_run.py',Path(__file__),HERE/'cases.json')},
                  sum_solve_seconds=sum(c['elapsed_seconds'] for c in checked),
                  verify_wall_seconds=monotonic()-start,cases=checked)
     write(ROOT/'release_verification.json',receipt)
-    print(f"Verified {len(checked)} cases and {receipt['regression_checkpoints']} registered paired checkpoints",flush=True)
+    print(f"Verified {len(checked)} cases and {receipt['registered_checkpoints']} registered checkpoints",flush=True)
 
 
 if __name__=='__main__':

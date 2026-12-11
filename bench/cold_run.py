@@ -1,4 +1,4 @@
-"""Run the nine registered cold arms serially and bind complete wall-clock packets."""
+"""Run the registered cold arms serially and bind complete wall-clock packets."""
 import argparse
 from fractions import Fraction
 from hashlib import sha256
@@ -15,6 +15,9 @@ from time import monotonic_ns, time_ns
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+sys.path.insert(0, str(ROOT))
+from certificate_json import dumps as dump_certificate, loads as load_certificate
+
 THREADS = ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','HIGHS_NUM_THREADS',
            'VECLIB_MAXIMUM_THREADS','NUMEXPR_NUM_THREADS')
 
@@ -28,6 +31,7 @@ def bind_sources():
         p.suffix in {'.py','.cpp','.hpp','.sh'} or p.name in {'price','audit_price'})]
     paths.extend(p for section in ('strongroot','primal_src','audit_src') for p in (ROOT/section).rglob('*')
                  if p.is_file() and '__pycache__' not in p.parts)
+    paths.append(HERE/'cold_run.py')
     return {str(p.relative_to(ROOT)):digest(p) for p in sorted(paths)}
 
 
@@ -74,19 +78,23 @@ def run_case(registration, output, source):
                         if received>seconds:
                             break
                         try:
-                            data = json.loads(raw)
+                            data = load_certificate(raw)
                         except json.JSONDecodeError:
                             data = dict(event='diagnostic',text=raw.decode('utf-8','replace'))
                         if data['event']=='certificate':
                             packet = data.pop('packet')
-                            encoded = (json.dumps(packet,separators=(',',':'))+'\n').encode()
+                            if (type(data['root_ready']) is not bool or type(data['root_handoff']) is not bool
+                                    or data['root_ready'] is not packet['root_ready']
+                                    or (data['root_handoff'] and not data['root_ready'])):
+                                raise ValueError(f'{case}: inconsistent root handoff event')
+                            encoded = (dump_certificate(packet)+'\n').encode()
                             name = sha256(encoded).hexdigest()+'.json'
                             save = directory/name
                             if not save.exists():
                                 save.write_bytes(encoded)
                             data['file'] = name
                             observed.append(dict(file=name,observed_seconds=received,L=data['L'],U=data['U'],
-                                                 root_ready=data['root_ready']))
+                                                 root_ready=data['root_ready'],root_handoff=data['root_handoff']))
                         if data['event'] in ('root','frontier','finish'):
                             progress.append(data)
                         data['observed_seconds'] = received
@@ -111,13 +119,14 @@ def run_case(registration, output, source):
             clock[tag] = found[-1]
     if progress:
         clock['frontier'] = progress[-1]
-    root = [q for q in observed if q['root_ready']]
-    if root:
-        clock['handoff'] = root[0]
+    handoffs = [q for q in observed if q['root_handoff']]
+    ready = next((q for q in observed if q['root_ready']),None)
+    if len(handoffs)==1 and handoffs[0]==ready:
+        clock['handoff'] = ready
     clock.update(returncode=returncode,received=len(observed),start_wall_ns=start_wall,start_mono_ns=start,
                  stop_wall_ns=stop_wall,stop_mono_ns=stop_mono,elapsed_seconds=elapsed())
     write(directory/'clock.json',clock)
-    if returncode not in (0,-signal.SIGTERM) or set(clock['packets'])!=set(map(str,marks)) or not root:
+    if returncode not in (0,-signal.SIGTERM) or set(clock['packets'])!=set(map(str,marks)) or 'handoff' not in clock:
         raise RuntimeError(f'{case}: missing packet or solver failure (return code {returncode})')
     if truth:
         last = clock['packets'][str(seconds)]

@@ -5,7 +5,6 @@ from functools import lru_cache, reduce
 from math import gcd, lcm
 import hashlib
 import json
-from pathlib import Path
 
 STATION = -2
 NATIVE_INT_MAX = 2**31 - 1
@@ -41,35 +40,67 @@ def integers(numbers):
     step = reduce(gcd, a, 0) or 1
     return [v // step for v in a], F(step, den)
 
-def load(path, vehicles=None):
-    return decode_graph(Path(path).read_bytes(), vehicles)
+def _unique_keys(pairs):
+    data = {}
+    for name, value in pairs:
+        if name in data:
+            raise ValueError(f"duplicate JSON field {name!r}")
+        data[name] = value
+    return data
+
+
+def _invalid_constant(value):
+    raise ValueError(f"invalid JSON numeric constant {value!r}")
+
+
+def decode_json(raw):
+    return json.loads(raw, parse_float=F, parse_constant=_invalid_constant,
+                      object_pairs_hook=_unique_keys)
+
+
+def quantity(value):
+    if type(value) not in (int, F, str):
+        raise ValueError(f"invalid graph quantity: {value!r}")
+    number = F(value)
+    if number < 0:
+        raise ValueError("nonnegative inputs required")
+    return number
 
 
 def decode_graph(raw, vehicles=None):
-    data = json.loads(raw, parse_float=F)
-    if data.get('start',0)!=0 or data.get('end',0)!=0:
+    data = decode_json(raw)
+    if any(type(data.get(key, 0)) is not int or data.get(key, 0) != 0 for key in ('start', 'end')):
         raise ValueError("this model requires the same depot 0 at both ends")
-    s, h, v, t = (data[k] for k in ('supply','population','service','travel'))
+    if not all(isinstance(data[k], list) for k in ('supply', 'population', 'service', 'travel')) or not all(
+            isinstance(row, list) for row in data['travel']):
+        raise ValueError("graph arrays and travel rows must be lists")
+    s, h, service = (list(map(quantity, data[k])) for k in ('supply', 'population', 'service'))
+    limit, capacity = (quantity(data[k]) for k in ('limit', 'capacity'))
+    travel = [[None if x is None else quantity(x) for x in row] for row in data['travel']]
     n = len(s)
-    t = [[(F(data['limit'])+1 if v is None else v) for v in row] for row in t]
-    if not (n == len(h) == len(v) == len(t) and n >= 1 and all(len(row)==n for row in t)):
+    if not (n == len(h) == len(service) == len(travel) and n >= 1 and all(len(row) == n for row in travel)):
         raise ValueError("matrix dimensions")
-    if any(F(x)<0 for x in [*s,*h,*v,*(x for row in t for x in row),data['limit'],data['capacity']]):
-        raise ValueError("nonnegative inputs required")
-    if any(F(a) and F(b) for a,b in zip(s,h)) or F(s[0]) or F(h[0]) or F(v[0]):
+    if any(a and b for a, b in zip(s, h)) or s[0] or h[0] or service[0]:
         raise ValueError("role or depot")
-    k = data.get('vehicles',1) if vehicles is None else vehicles
-    if vehicles is not None and 'vehicles' in data and vehicles != data['vehicles']:
+    k = data.get('vehicles', 1 if vehicles is None else vehicles)
+    if type(k) is not int or k < 0 or (vehicles is not None and type(vehicles) is not int):
+        raise ValueError("vehicle count")
+    if vehicles is not None and vehicles != k:
         raise ValueError('vehicle count disagrees with original graph')
-    if type(k) is not int or k < 0: raise ValueError("vehicle count")
-    st, unit = integers([F(data['capacity']),*(min(F(x),F(data['capacity'])) for x in s)])
+
+    capped = [min(x, capacity) for x in s]
+    # Each station is visited at most once. No route can load more than
+    # the aggregate of the individually capped pickups.
+    st, unit = integers([min(capacity, sum(capped)), *capped])
     pops, popunit = integers(h)
-    times, timeunit = integers([data['limit'],*v,*(x for row in t for x in row)])
-    active=min(k,sum(v>0 for v in st[1:]),sum(v>0 for v in pops))
-    g = dict(capacity=st[0],supply=st[1:],population=pops,vehicles=active,
-             limit=times[0],service=times[1:n+1],
-             travel=[times[n+1+i*n:n+1+(i+1)*n] for i in range(n)])
-    return g,unit,(popunit,timeunit),hashlib.sha256(raw).hexdigest()
+    times, timeunit = integers([limit, *service, *(x for row in travel for x in row if x is not None and x <= limit)])
+    arcs = iter(times[n+1:])
+    active = min(k, sum(x > 0 for x in st[1:]), sum(x > 0 for x in pops))
+    g = dict(capacity=st[0], supply=st[1:], population=pops, vehicles=active, raw_vehicles=k,
+             limit=times[0], service=times[1:n+1],
+             travel=[[times[0]+1 if x is None or x > limit else next(arcs) for x in row] for row in travel])
+    return g, unit, (popunit, timeunit), hashlib.sha256(raw).hexdigest()
+
 
 def cut(g, path, num, den):
     # A pair stores the cut intercept, its slope and its source-side agencies.
@@ -178,7 +209,7 @@ def ceil_div(a, b):
 
 @lru_cache(maxsize=16)
 def minimum_step(stocks, capacity, stock_limit):
-    """Least integer rounding step after canonical inventory renormalization."""
+    """Least rounding step for the canonical stock and effective capacity."""
     if len(stocks) > stock_limit:
         raise NativeRangeError('too many positive suppliers for the resource grid budget')
     values = (*stocks, capacity)
@@ -274,6 +305,8 @@ def upper_view(payload, vehicles):
         return graph, unit, units, digest, None
     step = minimum_step(tuple(s for s in graph['supply'] if s), graph['capacity'], limit)
     quantum = unit * step
+    # Rounding up keeps each pickup and the capacity feasible. Rounded
+    # capacity also stays within rounded total stock and survives decoding.
     upper = inventory_bytes(payload, [quantum*ceil_div(s,step) for s in graph['supply']],
                             quantum*ceil_div(graph['capacity'],step))
     coarse, coarse_unit, coarse_units, coarse_digest = decode_graph(upper, vehicles)

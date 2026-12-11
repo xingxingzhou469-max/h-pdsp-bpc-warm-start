@@ -1,12 +1,10 @@
 """Exact replay of physical routes and the original absolute-difference objective."""
 
-import hashlib
 import json
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations
 from math import gcd, lcm
-from pathlib import Path
 
 
 def require(condition, message):
@@ -44,11 +42,6 @@ def _invalid_constant(value):
     raise ValueError(f"invalid JSON numeric constant {value!r}")
 
 
-def read_json(path):
-    raw = Path(path).read_bytes()
-    return decode_json(raw), hashlib.sha256(raw).hexdigest()
-
-
 def decode_json(raw):
     return json.loads(raw, parse_float=Fraction, parse_constant=_invalid_constant,
                       object_pairs_hook=_unique_keys)
@@ -66,6 +59,7 @@ class Graph:
     limit: int
     time_unit: Fraction
     stock_unit: Fraction
+    population_unit: Fraction
     capacity: int
     vehicles: int
     people: int
@@ -90,7 +84,11 @@ def _unit(values):
 
 
 def graph_from_data(data, vehicles=None):
-    require(data.get("start", 0) == data.get("end", 0) == 0, "original depot must be node 0 at both ends")
+    for key in ("start", "end"):
+        require(integer(data.get(key, 0), key) == 0, "original depot must be node 0 at both ends")
+    require(all(isinstance(data[k], list) for k in ("supply", "population", "service", "travel"))
+            and all(isinstance(row, list) for row in data["travel"]),
+            "graph arrays and travel rows must be lists")
     supply = tuple(_raw_time(x, "supply") for x in data["supply"])
     population = tuple(_raw_time(x, "population") for x in data["population"])
     capacity = _raw_time(data["capacity"], "vehicle capacity")
@@ -102,26 +100,28 @@ def graph_from_data(data, vehicles=None):
     require(not (supply[0] or population[0] or services[0]), "the depot has no action or service")
     require(all(not (s and h) for s, h in zip(supply, population)),
             "each nondepot station has at most one action type")
-    if "vehicles" in data:
-        require(vehicles is None or vehicles == data["vehicles"], "vehicle count differs from original input")
-        vehicles = data["vehicles"]
-    vehicles = integer(vehicles, "original vehicle count")
+    if vehicles is not None:
+        integer(vehicles, "requested vehicle count")
+    registered = integer(data.get("vehicles", 1 if vehicles is None else vehicles), "original vehicle count")
+    require(vehicles is None or vehicles == registered, "vehicle count differs from original input")
 
     limit = _raw_time(data["limit"], "time limit")
     arcs = tuple(tuple(None if x is None else _raw_time(x, "travel duration") for x in row)
                  for row in travel)
-    time_unit = _unit([limit, *services, *(x if x is not None else limit + 1 for row in arcs for x in row)])
-    step = tuple(tuple(None if x is None else int((x + services[j]) / time_unit)
+    time_unit = _unit([limit, *services, *(x for row in arcs for x in row if x is not None and x <= limit)])
+    step = tuple(tuple(None if x is None or x > limit else int((x + services[j]) / time_unit)
                        for j, x in enumerate(row)) for row in arcs)
 
     capped = [min(x, capacity) for x in supply]
-    stock_unit = _unit([capacity, *capped])
+    effective_capacity = min(capacity, sum(capped))
+    stock_unit = _unit([effective_capacity, *capped])
     population_unit = _unit(population)
     supply_grid = tuple(int(x / stock_unit) for x in capped)
     population_grid = tuple(int(x / population_unit) for x in population)
-    active = min(vehicles, sum(s > 0 for s in supply_grid), sum(h > 0 for h in population_grid))
-    return Graph(supply, population, capacity, vehicles, supply_grid, population_grid, step,
-                 int(limit / time_unit), time_unit, stock_unit, int(capacity / stock_unit), active,
+    active = min(registered, sum(s > 0 for s in supply_grid), sum(h > 0 for h in population_grid))
+    return Graph(supply, population, capacity, registered, supply_grid, population_grid, step,
+                 int(limit / time_unit), time_unit, stock_unit, population_unit,
+                 int(effective_capacity / stock_unit), active,
                  sum(population_grid), sum(supply_grid))
 
 

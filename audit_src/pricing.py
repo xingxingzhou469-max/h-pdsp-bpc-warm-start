@@ -134,30 +134,51 @@ class Relaxation:
 
     def _sparse(self, remaining, node, remembered, hops):
         key = remaining, node, remembered, hops
-        if key in self._memo:
-            return self._memo[key]
+        memo = self._memo
+        if key in memo:
+            return memo[key]
         network = self.network
-        best = 0 if network.can_end(node, remaining) else None
-        alternative = None
-        best_dest = -1
-        forward_memory = remembered | (1 << node)
-        edges = network.edges[node] if hops != 0 else ()
-        for need, duration, dest, bit in edges:
-            if need > remaining:
-                break
-            if remembered & bit:
-                continue
-            value = self.suffix(remaining - duration, dest, forward_memory & self.masks[dest], node,
-                                hops - 1 if hops is not None else None)
-            if value is None:
-                continue
-            value += self.rewards[dest]
-            if best is None or value > best:
-                best, alternative, best_dest = value, best, dest
-            elif alternative is None or value > alternative:
-                alternative = value
-        self._memo[key] = best, alternative, best_dest
-        return best, alternative, best_dest
+
+        def frame(state):
+            remaining, node, remembered, hops = state
+            best = 0 if network.can_end(node, remaining) else None
+            alternative = None
+            best_dest = -1
+            forward_memory = remembered | (1 << node)
+            edges = network.edges[node] if hops != 0 else ()
+            next_hops = hops - 1 if hops is not None else None
+            for need, duration, dest, bit in edges:
+                if need > remaining:
+                    break
+                if remembered & bit:
+                    continue
+                child = remaining - duration, dest, forward_memory & self.masks[dest], next_hops
+                child_best, child_alternative, child_dest = yield child
+                value = child_alternative if node == child_dest else child_best
+                if value is None:
+                    continue
+                value += self.rewards[dest]
+                if best is None or value > best:
+                    best, alternative, best_dest = value, best, dest
+                elif alternative is None or value > alternative:
+                    alternative = value
+            return best, alternative, best_dest
+
+        # Evaluate unresolved suffixes in postorder and resume their parents with the memoized values.
+        pending = [(key, frame(key))]
+        value = None
+        while pending:
+            state, work = pending[-1]
+            try:
+                child = work.send(value)
+            except StopIteration as done:
+                value = memo[state] = done.value
+                pending.pop()
+            else:
+                value = memo.get(child)
+                if value is None:
+                    pending.append((child, frame(child)))
+        return memo[key]
 
     def global_bound(self):
         network = self.network
@@ -174,8 +195,18 @@ def parse_price(graph, proof):
     a = integer(proof["a"], "supply coefficient", 1)
     b = integer(proof["b"], "population coefficient", 1)
     bound = integer(proof["B"], "net route-price bound")
+    require(isinstance(proof["rent"], (list, tuple)), "invalid rent array")
     rent = tuple(integer(x, "station rent") for x in proof["rent"])
     require(len(rent) == graph.n and rent[0] == 0, "invalid rent array or depot rent")
+    oracle = proof["oracle"]
+    require(isinstance(oracle, dict), "invalid linear price oracle")
+    if "search_nodes" in oracle:
+        integer(oracle["search_nodes"], "linear price search nodes")
+    if "frontier_bound" in oracle:
+        frontier = oracle["frontier_bound"]
+        require(frontier is None or type(frontier) is int, "invalid linear price frontier bound")
+    if "exhausted" in oracle:
+        require(type(oracle["exhausted"]) is bool, "invalid linear price exhaustion flag")
     return a, b, rent, bound
 
 
@@ -184,13 +215,19 @@ def _rounds(graph, oracle, positive_weight):
     require(integer(oracle["positive_bound"], "positive-part price bound") == positive_weight,
             "positive-part price bound differs from the original data")
     rounds = oracle["rounds"]
+    require(isinstance(rounds, (list, tuple)), "invalid price rounds")
     active = oracle["active_round"]
     require(active is None or integer(active, "active price round") < len(rounds),
             "active round does not exist")
     options = []
     for index, row in enumerate(rounds):
+        require(isinstance(row, dict) and isinstance(row["lambda"], (list, tuple)),
+                "invalid price round or relaxation penalties")
         penalties = tuple(integer(x, "relaxed repeat penalty") for x in row["lambda"])
         neighborhood = row["neighborhoods"]
+        require(isinstance(neighborhood, (list, tuple)) and
+                all(isinstance(adjacent, (list, tuple)) for adjacent in neighborhood),
+                "invalid relaxation neighborhoods")
         require(len(penalties) == len(neighborhood) == graph.n and not penalties[0] and not neighborhood[0],
                 "invalid relaxation penalties or neighborhoods")
         masks = []
@@ -269,27 +306,36 @@ class PriceReplay:
             relaxation = self.relaxation = self._get_relaxation(*spec)
         path = []
 
-        def extend(node, previous, remaining, visited, net, available, loss):
-            self.states += 1
-            if net + available < threshold:
-                return
-            if relaxation:
-                tail = relaxation.suffix(remaining, node, visited & relaxation.masks[node], previous)
-                if tail is None or net + tail + relaxation.penalty_total - loss < threshold:
-                    return
-            path.append(node)
-            if net >= threshold and network.can_end(node, remaining):
-                yield tuple(path)
+        def children(node, remaining, visited, net, available, loss):
             for need, duration, dest, bit in network.edges[node]:
                 if need > remaining:
                     break
                 if not (visited & bit):
-                    yield from extend(dest, node, remaining - duration, visited | bit,
-                                      net + weights[dest], available - positive[dest],
-                                      loss + (relaxation.penalty[dest] if relaxation else 0))
-            path.pop()
+                    yield (dest, node, remaining - duration, visited | bit,
+                           net + weights[dest], available - positive[dest],
+                           loss + (relaxation.penalty[dest] if relaxation else 0))
 
-        for root in network.roots:
-            yield from extend(root, 0, network.graph.limit - network.depart[root], 1 << root,
-                              weights[root], self.cap - positive[root],
-                              relaxation.penalty[root] if relaxation else 0)
+        pending = [(
+            (root, 0, network.graph.limit - network.depart[root], 1 << root,
+             weights[root], self.cap - positive[root], relaxation.penalty[root] if relaxation else 0)
+            for root in network.roots
+        )]
+        while pending:
+            state = next(pending[-1], None)
+            if state is None:
+                pending.pop()
+                if path:
+                    path.pop()
+                continue
+            node, previous, remaining, visited, net, available, loss = state
+            self.states += 1
+            if net + available < threshold:
+                continue
+            if relaxation:
+                tail = relaxation.suffix(remaining, node, visited & relaxation.masks[node], previous)
+                if tail is None or net + tail + relaxation.penalty_total - loss < threshold:
+                    continue
+            path.append(node)
+            if net >= threshold and network.can_end(node, remaining):
+                yield tuple(path)
+            pending.append(children(node, remaining, visited, net, available, loss))

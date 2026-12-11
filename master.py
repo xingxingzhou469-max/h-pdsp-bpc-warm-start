@@ -71,15 +71,25 @@ class Pool:
             cache.append(w.denominator*(w.a*s+w.b*h) + (w.c*clips[i] if w.c else 0))
         return cache
 
-    def blocked(self, no, yes):
+    def blocked(self, no, yes, candidates=None):
         blocked = set()
         for e in no:
-            blocked.update(self.by_event[e])
+            routes = self.by_event[e]
+            blocked.update(routes if candidates is None else candidates & routes)
         for e in yes:
             if e[0] != STATION:
                 for v in stations(e):
-                    blocked.update(self.by_event[STATION, v]-self.by_event[e])
+                    routes = self.by_event[STATION, v]
+                    if candidates is not None:
+                        routes = candidates & routes
+                    blocked.update(routes - self.by_event[e])
         return blocked
+
+    def triplet_routes(self, triple, candidates=None):
+        a,b,c = (self.by_event[STATION,v] for v in triple)
+        if candidates is not None:
+            a,b,c = a & candidates, b & candidates, c & candidates
+        return (a&b)|(a&c)|(b&c)
 
 
 def add_columns(lp, paths, costs, masks, cut_masks, offset):
@@ -102,6 +112,9 @@ def add_packing_rows(lp, n, k):
 class Fit:
     rents: list
     charges: list
+    vehicle_dual: float
+    station_duals: tuple
+    cut_duals: tuple
     support: list
     basis: object
     seconds: float
@@ -128,8 +141,11 @@ class RestrictedMaster:
         self.lp_to_pool = []
         self.pool_to_lp = {}
         self.recent_active = set()
+        self.pinned = set()
         self.seen_pool = 0
         self.generation = 0
+        self.working_version = 0
+        self.branch = (), ()
         self.disabled = set()
         self.required = set()
         self.status = ''
@@ -161,41 +177,73 @@ class RestrictedMaster:
         self.lp_to_pool.extend(ids)
         add_columns(self.lp, paths, costs, masks, self.cut_masks, self.n)
 
+    def include(self, pool_ids, branch=None):
+        """Add omitted routes up to the space left by the pinned working set."""
+        room = self.MAX_COLS - len(self.pinned)
+        if room < 0:
+            raise ValueError('pinned routes exceed the working set limit')
+        if branch is not None and branch != self.branch:
+            self._set_branch(*branch)
+        ids = sorted(set(pool_ids) - self.pool_to_lp.keys())[:room]
+        self.pinned.update(ids)
+        if not ids:
+            return 0
+        values = self.pool.wage(self.wage)
+        if len(self.lp_to_pool) + len(ids) > self.MAX_COLS:
+            self._compact(values)
+        else:
+            self._append_pool_ids(ids, values)
+            self.working_version += 1
+            disabled = sorted(self.pool_to_lp[i] for i in self.pool.blocked(*self.branch, set(ids)))
+            if disabled:
+                self.lp.changeColsBounds(len(disabled), [j+self.offset for j in disabled],
+                                         np.zeros(len(disabled)), np.zeros(len(disabled)))
+                self.disabled.update(disabled)
+        return len(ids)
+
     def _compact(self, values):
         total = len(values)
-        keep = set(self.recent_active)
-        if len(keep) > 1600:
-            keep = set(sorted(keep, key=values.__getitem__, reverse=True)[:1600])
-        recent_start = max(0, total-1000)
-        keep.update(range(recent_start, total))
-        rem = max(0, self.KEEP_COLS-len(keep))
+        keep = set(self.pinned)
+        if len(keep) > self.MAX_COLS:
+            raise ValueError('pinned routes exceed the working set limit')
+        target = min(self.KEEP_COLS,self.MAX_COLS)
+        active = self.recent_active - keep
+        active_limit = min(1600,max(0,target-len(keep)))
+        if len(active) > active_limit:
+            active = sorted(active, key=values.__getitem__, reverse=True)[:active_limit]
+        keep.update(active)
+        recent_limit = min(1000,max(0,target-len(keep)))
+        keep.update(range(max(0,total-recent_limit),total))
+        rem = max(0, target-len(keep))
         if rem and total:
             arr = np.asarray(values, dtype=np.float64)
             k = min(total, rem+len(keep))
             top = np.argpartition(-arr, k-1)[:k].tolist()
             for pid in top:
-                if len(keep) >= self.KEEP_COLS:
+                if len(keep) >= target:
                     break
                 keep.add(pid)
         selected = sorted(keep)
-        old_triples = list(self.cut_triples)
+        old_triples = [t for t in self.cut_triples if self.cut_ids[t] in self.active_cuts]
         self.cut_triples = []
         self.lp_to_pool = []
         self.pool_to_lp = {}
         self.generation += 1
+        self.working_version += 1
         self._init_lp()
         self._append_pool_ids(selected, values)
-        if old_triples:
-            self.activate(old_triples)
+        self.activate(old_triples)
+        self._set_branch(*self.branch)
         self.seen_pool = total
+        self.recent_active.intersection_update(keep)
 
     def activate(self, triples):
         lp = self.lp
         for triple in triples:
             if triple in self.cut_ids:
                 continue
-            a,b,c = (self.pool.by_event[STATION,v] for v in triple)
-            columns = sorted(self.pool_to_lp[j]+self.offset for j in ((a&b)|(a&c)|(b&c)) if j in self.pool_to_lp)
+            columns = sorted(self.pool_to_lp[j]+self.offset for j in self.pool.triplet_routes(triple)
+                             if j in self.pool_to_lp)
             self.cut_ids[triple] = self.n+len(self.cut_masks)
             self.cut_masks.append(sum(1<<v for v in triple))
             self.cut_triples.append(triple)
@@ -207,21 +255,11 @@ class RestrictedMaster:
                                 [1. if j in active else INF for j in changed])
         self.active_cuts = active
 
-    def fit(self, node, triples, seconds):
-        values = self.pool.wage(self.wage)
-        total = len(values)
-        if self.seen_pool < total:
-            new_count = total-self.seen_pool
-            if len(self.lp_to_pool)+new_count > self.MAX_COLS:
-                self._compact(values)
-            else:
-                self._append_pool_ids(list(range(self.seen_pool, total)), values)
-                self.seen_pool = total
+    def _set_branch(self, no, yes):
         lp = self.lp
-        self.activate(triples)
-        mandatory = set().union(*(stations(e) for e in node.yes))
-        blocked = self.pool.blocked(node.no, node.yes)
-        disabled = {self.pool_to_lp[j] for j in blocked if j in self.pool_to_lp}
+        mandatory = set().union(*(stations(e) for e in yes))
+        blocked = self.pool.blocked(no, yes, set(self.pool_to_lp))
+        disabled = {self.pool_to_lp[j] for j in blocked}
         diff = sorted(disabled ^ self.disabled)
         if diff:
             lp.changeColsBounds(len(diff), [v+self.offset for v in diff], np.zeros(len(diff)),
@@ -233,6 +271,22 @@ class RestrictedMaster:
             lp.changeRowsBounds(len(changed), changed, amounts, np.ones(len(changed)))
             lp.changeColsBounds(len(changed), [v-1 for v in changed], np.zeros(len(changed)), amounts)
         self.required = mandatory
+        self.branch = no, yes
+
+    def fit(self, node, triples, seconds):
+        values = self.pool.wage(self.wage)
+        total = len(values)
+        if self.seen_pool < total:
+            new = [i for i in range(self.seen_pool, total) if i not in self.pool_to_lp]
+            if len(self.lp_to_pool)+len(new) > self.MAX_COLS:
+                self._compact(values)
+            else:
+                self._append_pool_ids(new, values)
+                self.working_version += int(bool(new))
+                self.seen_pool = total
+        lp = self.lp
+        self.activate(triples)
+        self._set_branch(node.no, node.yes)
         old = node.bases.get(self.wage)
         if old is not None and len(old) == 3 and old[0] == self.generation:
             _, columns, rows = old
@@ -249,13 +303,16 @@ class RestrictedMaster:
         if status != highspy.HighsModelStatus.kOptimal:
             return None
         x = lp.getSolution()
-        rents = [0, *[max(0, round(-p*self.unit)) for p in x.row_dual[1:self.n]]]
+        duals = tuple(-p*self.unit for p in x.row_dual)
+        rents = [0, *[max(0, round(p)) for p in duals[1:self.n]]]
         rents = [p if s or h else 0 for p, s, h in zip(rents, self.g['supply'], self.g['population'], strict=True)]
         basis = lp.getBasis()
-        support = [(self.lp_to_pool[j], v) for j, v in enumerate(x.col_value[self.offset:]) if v > 1e-8 and j not in disabled]
+        support = [(self.lp_to_pool[j], v) for j, v in enumerate(x.col_value[self.offset:]) if v > 1e-8 and j not in self.disabled]
         self.recent_active.update(pid for pid, _ in support)
-        charges = [max(0,round(-x.row_dual[self.cut_ids[t]]*self.unit)) for t in triples]
-        return Fit(rents, charges, support, (self.generation, basis.col_status, basis.row_status), elapsed,
+        cut_duals = tuple(duals[self.cut_ids[t]] for t in triples)
+        charges = [max(0,round(p)) for p in cut_duals]
+        return Fit(rents, charges, duals[0], (0., *duals[1:self.n]), cut_duals,
+                   support, (self.generation, basis.col_status, basis.row_status), elapsed,
                    lp.getInfo().simplex_iteration_count, sum(x.col_value[:self.offset]), -lp.getObjectiveValue()*self.unit)
 
 
